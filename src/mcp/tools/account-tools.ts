@@ -1,0 +1,277 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { validateAccountId } from "../../domain/paths.js";
+import type { MuseService } from "../../muse/muse-service.js";
+import {
+  accountIdSchema,
+  accountListOutputSchema,
+  accountLoginOutputSchema,
+  accountLogoutOutputSchema,
+  accountProxyOutputSchema,
+  accountStatusOutputSchema,
+  doctorOutputSchema,
+  errorResult,
+  optionalAccountIdSchema,
+  optionalProxySchema,
+  resetMuseOutputSchema,
+  setDefaultAccountOutputSchema,
+  structuredOk,
+} from "../schemas.js";
+
+export function registerAccountTools(server: McpServer, muse: MuseService): void {
+  server.registerTool(
+    "muse_doctor",
+    {
+      title: "Run Muse AI Plugin Diagnostics",
+      description:
+        "Inspect local environment health (Node.js version, detected Chrome/Chromium/Edge browser, plugin data directory, FFprobe, and Muse AI login session) without opening a browser.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema.describe("Optional local account ID to validate."),
+      },
+      outputSchema: doctorOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ accountId }) => {
+      try {
+        if (accountId !== undefined) validateAccountId(accountId);
+        const report = await muse.doctor();
+        return structuredOk({ ...report });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_status",
+    {
+      title: "Check Muse AI Account Status",
+      description:
+        "Check whether a Muse AI account is signed in and ready, and automatically import any queued Deti Bridge browser session if present.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        verifyLive: z
+          .boolean()
+          .default(false)
+          .describe("Set true to actively verify the saved session headlessly against https://muse.ai."),
+      },
+      outputSchema: accountStatusOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountId, verifyLive }) => {
+      try {
+        const result = await muse.getAccountStatus({
+          ...(accountId ? { accountId } : {}),
+          verifyLive,
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_login",
+    {
+      title: "Connect Muse AI via Deti Bridge",
+      description:
+        "Arm the localhost Deti Bridge extension endpoint so the user can transfer their existing signed-in Meta Muse session from Chrome/Edge without opening a separate browser window, and return waiting_for_login immediately.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        label: z.string().min(1).max(100).optional().describe("Optional display label for this account profile."),
+        force: z
+          .boolean()
+          .default(false)
+          .describe("Set true to re-arm Deti Bridge for a fresh session even if the account was marked connected."),
+        proxy: optionalProxySchema,
+      },
+      outputSchema: accountLoginOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountId, label, force, proxy }) => {
+      try {
+        const result = await muse.beginInteractiveLogin({
+          ...(accountId ? { accountId } : {}),
+          ...(label ? { label } : {}),
+          force,
+          ...(proxy !== undefined ? { proxy } : {}),
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_proxy",
+    {
+      title: "Configure Muse AI Account Proxy",
+      description:
+        "Inspect, set, or clear the HTTP/HTTPS/SOCKS proxy used by Chromium for a Muse AI account. Omit proxy to inspect current config, or pass 'none' / '' to clear.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        proxy: optionalProxySchema,
+      },
+      outputSchema: accountProxyOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ accountId, proxy }) => {
+      try {
+        const result = await muse.setAccountProxy({
+          ...(accountId ? { accountId } : {}),
+          ...(proxy !== undefined ? { proxy } : {}),
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_reset_muse",
+    {
+      title: "Reset Muse AI (Đặt lại Muse)",
+      description:
+        "Perform Settings -> Data Controls -> Reset Muse ('Đặt lại Muse') on https://muse.ai, optionally routing Chromium through a specified proxy for the reset operation.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        proxy: optionalProxySchema,
+        agentName: z
+          .string()
+          .min(1)
+          .max(100)
+          .default("Muse")
+          .describe("Muse agent name typed into the Reset Muse confirmation dialog (default: 'Muse')."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe("Set true to navigate to Settings -> Data Controls and verify the Reset Muse button without resetting."),
+      },
+      outputSchema: resetMuseOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountId, proxy, agentName, dryRun }) => {
+      try {
+        const result = await muse.resetMuse({
+          ...(accountId ? { accountId } : {}),
+          ...(proxy !== undefined ? { proxy } : {}),
+          agentName,
+          dryRun,
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_logout",
+    {
+      title: "Sign Out of Muse AI",
+      description:
+        "Close any running browser session for the account and wipe its saved local profile/cookies. Optionally remove the account record completely.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        removeRecord: z
+          .boolean()
+          .default(false)
+          .describe("Set true to delete the account record from accounts.json in addition to clearing cookies/profile."),
+      },
+      outputSchema: accountLogoutOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ accountId, removeRecord }) => {
+      try {
+        const result = await muse.logoutAccount(accountId, { removeRecord });
+        return structuredOk(result);
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_list_accounts",
+    {
+      title: "List Muse AI Accounts",
+      description:
+        "List all configured local Muse AI account profiles, connection states, busy/parallel status, and default account ID without revealing secrets.",
+      inputSchema: {},
+      outputSchema: accountListOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      try {
+        const result = await muse.listAccounts();
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_set_default_account",
+    {
+      title: "Set Default Muse AI Account",
+      description: "Switch the default local Muse AI account profile used when accountId is omitted on stateful calls.",
+      inputSchema: {
+        accountId: accountIdSchema.describe("Existing local account ID to make default."),
+      },
+      outputSchema: setDefaultAccountOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ accountId }) => {
+      try {
+        const result = await muse.setDefaultAccount(accountId);
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+}

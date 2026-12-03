@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.tmp/
+.muse-profile/
+*.har
+.env
+.env.local
+.env*
+*.pem
+*.key

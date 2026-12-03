@@ -1,0 +1,58 @@
+{
+  "name": "@deti/muse-ai-mcp",
+  "version": "0.1.0",
+  "description": "Deti plugin and stdio MCP server for Meta Muse (https://muse.ai) chat, Hatch agent tasks, image generation, and video generation via isolated Chromium sessions.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "deti-muse-mcp": "dist/index.js",
+    "muse-ai-mcp": "dist/index.js",
+    "deti-muse-cli": "dist/cli.js"
+  },
+  "files": [
+    "deti-plugin.json",
+    "dist",
+    "icons",
+    "guides",
+    "README.md",
+    "CLAUDE.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && tsx --test tests/**/*.test.ts",
+    "test:unit": "tsx --test tests/domain/*.test.ts tests/infra/*.test.ts tests/muse/*.test.ts",
+    "test:mcp": "npm run build && tsx --test tests/mcp/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "cli": "tsx src/cli.ts",
+    "doctor": "tsx src/cli.ts doctor"
+  },
+  "keywords": [
+    "deti",
+    "mcp",
+    "model-context-protocol",
+    "muse-ai",
+    "meta-muse",
+    "hatch",
+    "playwright"
+  ],
+  "author": "Deti Ecosystem",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "playwright": "^1.58.2",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "id": "muse-ai",
+  "server": "deti/muse-ai-mcp",
+  "version": "0.1.0",
+  "title": {
+    "vi": "Muse AI",
+    "en": "Muse AI"
+  },
+  "description": {
+    "vi": "Chat, chạy tác vụ Hatch VM, tạo ảnh và tạo video bằng Meta Muse (muse.ai), kết nối phiên qua extension Deti Bridge.",
+    "en": "Chat, run Hatch VM tasks, and generate images/videos with Meta Muse (muse.ai) via the Deti Bridge browser extension."
+  },
+  "icon": "icons/muse-ai.svg",
+  "category": "media",
+  "licence": "MIT",
+  "transport": {
+    "type": "stdio",
+    "command": "node",
+    "args": ["h:/Deti-Ecosystem/deti-plugins-mcp/muse-ai-mcp/dist/index.js"]
+  },
+  "auth": {
+    "type": "none"
+  },
+  "connections": {
+    "shared": true,
+    "personal": true
+  },
+  "purpose": {
+    "image": ["muse_generate_image"],
+    "video": ["muse_generate_video"]
+  },
+  "tools": {
+    "default": "ask",
+    "allow": [
+      "muse_chat",
+      "muse_generate_*",
+      "muse_job_status",
+      "muse_read_chat",
+      "muse_list_chats",
+      "muse_list_accounts",
+      "muse_account_status",
+      "muse_doctor"
+    ],
+    "askAdmin": [
+      "muse_account_login",
+      "muse_account_logout",
+      "muse_account_proxy",
+      "muse_set_default_account",
+      "muse_reset_muse"
+    ],
+    "off": []
+  },
+  "guide": "guides/muse-ai",
+  "minDeti": "1.30.0"
+}
