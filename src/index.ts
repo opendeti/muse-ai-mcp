@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { loadRuntimeConfig } from "./config/env.js";
+import { loadRuntimeConfig, takeRuntimeSecret } from "./config/env.js";
 import { BrowserManager } from "./infra/browser-manager.js";
 import { CookieBridge } from "./infra/cookie-bridge.js";
 import { StderrLogger } from "./infra/logger.js";
@@ -9,6 +9,7 @@ import { createMuseMcpServer } from "./mcp/server.js";
 import { MuseService } from "./muse/muse-service.js";
 
 const config = loadRuntimeConfig();
+const runtimeSecret = takeRuntimeSecret();
 const logger = new StderrLogger(config.logLevel, "deti-muse-mcp");
 const store = new MuseStore(config.dataDir);
 await store.initialize();
@@ -26,7 +27,7 @@ const browsers = new BrowserManager(store, {
   logger,
 });
 
-const cookieBridge = new CookieBridge(config.bridgePorts, logger);
+const cookieBridge = new CookieBridge(config.bridgePorts, logger, { runtimeSecret });
 try {
   await cookieBridge.start();
 } catch (error) {

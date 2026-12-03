@@ -79,7 +79,8 @@ Xem hướng dẫn chi tiết, công thức gọi tool, xử lý lỗi và giớ
 | `MUSE_MCP_HEADLESS` | `auto` | `auto` / `1` (headless mặc định); `0` (luôn hiện cửa sổ khi gỡ lỗi) |
 | `MUSE_MCP_LOG_LEVEL` | `info` | Mức log ghi ra `stderr`: `debug`, `info`, `warn`, `error`, `silent` |
 | `MUSE_MCP_INITIAL_WAIT_SECONDS` | `15` | Trần chờ ban đầu (`1`–`25` giây) |
-| `MUSE_MCP_BRIDGE_PORTS` | `37421..37440` | Danh sách cổng localhost cho extension **Deti Bridge** |
+| `MUSE_MCP_BRIDGE_PORTS` | `37421..37440` | Danh sách cổng localhost của cổng phiên cục bộ (Deti trao phiên qua đây) |
+| `DETI_RUNTIME_SECRET` | *(Deti đặt, ngẫu nhiên mỗi lần chạy)* | Khóa duy nhất `POST /session` chấp nhận, gửi qua header `X-Deti-Runtime-Secret`; không đặt = mọi phiên bị từ chối. Bị gỡ khỏi biến môi trường khi khởi động để trình duyệt con không thừa hưởng |
 | `DETI_BRIDGE_EXTENSION_DIR` | `../deti-bridge-extension` | Đường dẫn tới thư mục extension **Deti Bridge** |
 | `MUSE_MCP_PROXY` | *(trống — kết nối trực tiếp)* | Proxy mặc định cho Chromium (`http://[user:pass@]host:port`, `socks5://host:port`, hoặc `host:port[:user:pass]`) |
 | `MUSE_MCP_VIDEO_PROXY` | *(trống)* | Proxy mặc định chỉ dùng lúc gửi prompt video (`muse_generate_video`) và `muse_reset_muse` |

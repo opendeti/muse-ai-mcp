@@ -108,6 +108,16 @@ export function resolveMuseUrl(raw: string | undefined): string {
   return trimmed.replace(/\/+$/, "");
 }
 
+/**
+ * The secret Deti started this process with (DETI_RUNTIME_SECRET): the only key that lets a browser session into the
+ * local session bridge. It is taken out of the environment so the browsers this process launches never inherit it.
+ */
+export function takeRuntimeSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env.DETI_RUNTIME_SECRET?.trim();
+  delete env.DETI_RUNTIME_SECRET;
+  return value ? value : undefined;
+}
+
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
   const browserExecutable = env.MUSE_MCP_BROWSER_EXECUTABLE?.trim();
   const proxy = env.MUSE_MCP_PROXY?.trim();

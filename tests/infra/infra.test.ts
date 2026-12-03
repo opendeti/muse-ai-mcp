@@ -8,12 +8,30 @@ import test from "node:test";
 import { atomicWriteJson, readJsonFile } from "../../src/infra/atomic-fs.js";
 import { findBrowserExecutable } from "../../src/infra/browser-detector.js";
 import { BrowserManager } from "../../src/infra/browser-manager.js";
-import { CookieBridge } from "../../src/infra/cookie-bridge.js";
+import { CookieBridge, RUNTIME_SECRET_HEADER, runtimeSecretMatches } from "../../src/infra/cookie-bridge.js";
+import { takeRuntimeSecret } from "../../src/config/env.js";
 import { KeyedMutex, withFileLock } from "../../src/infra/file-lock.js";
-import { sanitizeLogContext } from "../../src/infra/logger.js";
+import { sanitizeLogContext, type Logger } from "../../src/infra/logger.js";
 import { probeMedia } from "../../src/infra/media-probe.js";
 import { MuseStore } from "../../src/infra/store.js";
 import { MuseService } from "../../src/muse/muse-service.js";
+
+const EXTENSION_ORIGIN = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+// A fake runtime secret (what Deti would pass as DETI_RUNTIME_SECRET); never a real one.
+const RUNTIME_SECRET = "test-runtime-secret-0123456789abcdef";
+const DETI_HEADERS = { "Content-Type": "application/json", [RUNTIME_SECRET_HEADER]: RUNTIME_SECRET };
+
+/** A logger that keeps every line it is given (to prove nothing secret is logged). */
+function capturingLogger(lines: string[]): Logger {
+  const logger: Logger = {
+    debug: (message, context) => void lines.push(`${message} ${JSON.stringify(context ?? {})}`),
+    info: (message, context) => void lines.push(`${message} ${JSON.stringify(context ?? {})}`),
+    warn: (message, context) => void lines.push(`${message} ${JSON.stringify(context ?? {})}`),
+    error: (message, context) => void lines.push(`${message} ${JSON.stringify(context ?? {})}`),
+    child: () => logger,
+  };
+  return logger;
+}
 
 test("atomicWriteJson and readJsonFile round-trip safely", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "muse-infra-fs-"));
@@ -112,7 +130,7 @@ test("probeMedia extracts dimensions from PNG buffer and redacts log context", a
 });
 
 test("CookieBridge enforces extension origins, advertises Muse metadata, and filters domains", async (context) => {
-  const bridge = new CookieBridge([0]);
+  const bridge = new CookieBridge([0], undefined, { runtimeSecret: RUNTIME_SECRET });
   context.after(async () => bridge.close());
   const port = await bridge.start();
 
@@ -139,10 +157,7 @@ test("CookieBridge enforces extension origins, advertises Muse metadata, and fil
 
   const sendResponse = await fetch(`http://127.0.0.1:${port}/session`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    },
+    headers: DETI_HEADERS,
     body: JSON.stringify({
       profile: "Meta Work",
       cookies: [
@@ -162,6 +177,84 @@ test("CookieBridge enforces extension origins, advertises Muse metadata, and fil
   assert.equal(claimed.cookies.length, 2);
   assert.equal(claimed.profile, "Meta Work");
 });
+
+test("CookieBridge: POST /session admits only Deti's runtime secret", async (context) => {
+  const lines: string[] = [];
+  const bridge = new CookieBridge([0], capturingLogger(lines), { runtimeSecret: RUNTIME_SECRET });
+  context.after(async () => bridge.close());
+  const port = await bridge.start();
+  const url = `http://127.0.0.1:${port}/session`;
+  const fakeCookies = [{ name: "muse_sess", value: "fake-cookie-value-42", domain: ".muse.ai", path: "/", secure: true }];
+  const post = (headers: Record<string, string>, accountId?: string) =>
+    fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ ...(accountId ? { accountId } : {}), cookies: fakeCookies }),
+    });
+  const refusal = async (response: Response) => {
+    assert.equal(response.status, 403);
+    return ((await response.json()) as { error: string }).error;
+  };
+
+  // No Origin and no secret: a local process cannot push a session.
+  assert.equal(await refusal(await post({})), "runtime_secret_required");
+  // An extension Origin with nothing armed, and with an account armed and waiting: still refused without the secret.
+  assert.equal(await refusal(await post({ Origin: EXTENSION_ORIGIN })), "runtime_secret_required");
+  const waiting = bridge.waitForSession(30, "work");
+  assert.equal(await refusal(await post({ Origin: EXTENSION_ORIGIN }, "work")), "runtime_secret_required");
+  assert.equal(await refusal(await post({ Origin: EXTENSION_ORIGIN })), "runtime_secret_required");
+  // A wrong secret (same length and a different length) is refused.
+  assert.equal(await refusal(await post({ [RUNTIME_SECRET_HEADER]: RUNTIME_SECRET.replace(/.$/, "x") }, "work")), "runtime_secret_mismatch");
+  assert.equal(await refusal(await post({ [RUNTIME_SECRET_HEADER]: "short" }, "work")), "runtime_secret_mismatch");
+  // A web page is turned away before anything else.
+  const web = await post({ Origin: "https://evil.example", [RUNTIME_SECRET_HEADER]: RUNTIME_SECRET }, "work");
+  assert.equal(web.status, 403);
+  assert.equal(((await web.json()) as { error: string }).error, "extension_origin_required");
+
+  // The discovery endpoint names no account while one is waiting.
+  const status = (await (await fetch(`http://127.0.0.1:${port}/status`)).json()) as Record<string, unknown>;
+  assert.equal(status.waitingForBrowser, true);
+  assert.equal(status.pendingAccountIds, undefined);
+  assert.equal(status.pendingAccounts, undefined);
+  assert.doesNotMatch(JSON.stringify(status), /"work"/);
+
+  // The right secret is accepted and goes to the waiting account.
+  const accepted = await post({ [RUNTIME_SECRET_HEADER]: RUNTIME_SECRET }, "work");
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(await accepted.json(), { ok: true, accountId: "work", cookieCount: 1, waitingRequestClaimed: true });
+  const session = await waiting;
+  assert.equal(session.accountId, "work");
+  assert.equal(session.cookies[0]?.value, "fake-cookie-value-42");
+
+  // Refusals were logged with their reason only; no cookie and no secret reached the log.
+  assert.ok(lines.some((line) => line.includes("runtime_secret_required")));
+  assert.ok(lines.every((line) => !line.includes("fake-cookie-value-42") && !line.includes(RUNTIME_SECRET)));
+});
+
+test("CookieBridge: without DETI_RUNTIME_SECRET every session is refused", async (context) => {
+  const bridge = new CookieBridge([0]);
+  context.after(async () => bridge.close());
+  const port = await bridge.start();
+  bridge.armForSession(30, { accountId: "work" });
+  const response = await fetch(`http://127.0.0.1:${port}/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: EXTENSION_ORIGIN, [RUNTIME_SECRET_HEADER]: "anything" },
+    body: JSON.stringify({ cookies: [{ name: "muse_sess", value: "fake", domain: ".muse.ai" }] }),
+  });
+  assert.equal(response.status, 403);
+  assert.equal(((await response.json()) as { error: string }).error, "runtime_secret_unset");
+
+  assert.equal(runtimeSecretMatches(undefined, "anything"), false);
+  assert.equal(runtimeSecretMatches("abc", undefined), false);
+  assert.equal(runtimeSecretMatches("abc", ["abc"]), false);
+  assert.equal(runtimeSecretMatches("abc", "abc"), true);
+
+  const env: NodeJS.ProcessEnv = { DETI_RUNTIME_SECRET: "  fake-secret  " };
+  assert.equal(takeRuntimeSecret(env), "fake-secret");
+  assert.equal(env.DETI_RUNTIME_SECRET, undefined, "the secret leaves the environment the browsers inherit");
+  assert.equal(takeRuntimeSecret({}), undefined);
+});
+
 
 test("MuseStore and BrowserManager resolve proxy precedence cleanly", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "muse-proxy-prec-"));
@@ -312,7 +405,7 @@ test("BrowserManager routes Chromium through authenticated HTTP proxy via CDP", 
 
 test("Muse multi-account: store selection, CookieBridge multi-session waiters, and parallel dispatch across accounts", async (context) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "muse-multi-acc-"));
-  const bridge = new CookieBridge([0]);
+  const bridge = new CookieBridge([0], undefined, { runtimeSecret: RUNTIME_SECRET });
   context.after(async () => {
     await bridge.close();
     rmSync(dir, { recursive: true, force: true });
@@ -337,13 +430,16 @@ test("Muse multi-account: store selection, CookieBridge multi-session waiters, a
   const port = await bridge.start();
   const waitAlpha = bridge.waitForSession(30, "alpha");
   const waitBeta = bridge.waitForSession(30, "beta");
+  // the discovery endpoint never names them; the bridge itself still knows both
   const statusRes = await fetch(`http://127.0.0.1:${port}/status`);
-  const statusJson = (await statusRes.json()) as { pendingAccountIds?: string[] };
-  assert.deepEqual(statusJson.pendingAccountIds?.sort(), ["alpha", "beta"]);
+  const statusJson = (await statusRes.json()) as { pendingAccountIds?: string[]; waitingForBrowser: boolean };
+  assert.equal(statusJson.waitingForBrowser, true);
+  assert.equal(statusJson.pendingAccountIds, undefined);
+  assert.deepEqual(bridge.status().pendingAccountIds?.sort(), ["alpha", "beta"]);
 
   await fetch(`http://127.0.0.1:${port}/session`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    headers: DETI_HEADERS,
     body: JSON.stringify({
       accountId: "beta",
       profile: "Beta Chrome",
@@ -352,7 +448,7 @@ test("Muse multi-account: store selection, CookieBridge multi-session waiters, a
   });
   await fetch(`http://127.0.0.1:${port}/session`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    headers: DETI_HEADERS,
     body: JSON.stringify({
       accountId: "alpha",
       profile: "Alpha Chrome",

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { loadRuntimeConfig } from "./config/env.js";
+import { loadRuntimeConfig, takeRuntimeSecret } from "./config/env.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./domain/paths.js";
 import { findBrowserExecutable } from "./infra/browser-detector.js";
 import { BrowserManager } from "./infra/browser-manager.js";
@@ -19,6 +19,7 @@ async function main(): Promise<void> {
   const sub = args[1];
 
   const config = loadRuntimeConfig();
+  const runtimeSecret = takeRuntimeSecret();
   const logger = new StderrLogger(config.logLevel, "deti-muse-cli");
   const store = new MuseStore(config.dataDir);
   await store.initialize();
@@ -36,7 +37,7 @@ async function main(): Promise<void> {
     logger,
   });
 
-  const cookieBridge = new CookieBridge(config.bridgePorts, logger);
+  const cookieBridge = new CookieBridge(config.bridgePorts, logger, { runtimeSecret });
 
   const muse = new MuseService({
     store,

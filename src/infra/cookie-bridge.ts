@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
   BRIDGE_MAX_BODY_BYTES,
@@ -39,14 +39,42 @@ interface QueuedEntry {
   expiresAt: number;
 }
 
+/** The header Deti sends its runtime secret in when it hands a browser session over (POST /session). */
+export const RUNTIME_SECRET_HEADER = "x-deti-runtime-secret";
+
+/**
+ * Who may read the discovery endpoints (/status, /health): local tools without an Origin and browser extensions.
+ * Regular websites always send an http(s) Origin header and are strictly rejected. This check never admits a session.
+ */
 export function isAllowedExtensionOrigin(origin: string | undefined): boolean {
-  // Chromium/Edge may omit Origin for extension requests granted localhost host permissions.
-  // Regular websites always send an http(s) Origin header and are strictly rejected.
   return (
     origin === undefined ||
     /^chrome-extension:\/\/[a-p]{32}$/.test(origin) ||
     /^extension:\/\/[a-p]{32}$/.test(origin)
   );
+}
+
+/**
+ * Whether `given` is the runtime secret this process was started with, compared in constant time (both sides are hashed
+ * first, so their lengths never leak). Without a configured secret nothing matches.
+ */
+export function runtimeSecretMatches(expected: string | undefined, given: unknown): boolean {
+  if (!expected || typeof given !== "string" || given.length === 0) return false;
+  const digest = (value: string) => createHash("sha256").update(value, "utf8").digest();
+  return timingSafeEqual(digest(expected), digest(given));
+}
+
+/** Why a POST /session was refused (a short machine word; never any part of the request). */
+function sessionRefusal(expected: string | undefined, given: unknown): string | undefined {
+  if (!expected) return "runtime_secret_unset";
+  if (typeof given !== "string" || given.length === 0) return "runtime_secret_required";
+  return runtimeSecretMatches(expected, given) ? undefined : "runtime_secret_mismatch";
+}
+
+/** The kind of Origin a request carried, for the refusal log (never the full value of an unknown one). */
+function originKind(origin: string | undefined): string {
+  if (origin === undefined) return "none";
+  return /^(?:chrome-)?extension:\/\//.test(origin) ? "extension" : "other";
 }
 
 export function isMuseCookieDomain(domain: string): boolean {
@@ -105,12 +133,19 @@ export class CookieBridge {
   private readonly armedAccounts = new Map<string, ArmedEntry>();
   private readonly queuedSessions = new Map<string, QueuedEntry>();
   private readonly logger: Logger;
+  private readonly runtimeSecret: string | undefined;
 
+  /**
+   * `options.runtimeSecret`: the DETI_RUNTIME_SECRET this process was started with. POST /session accepts a session only
+   * when its X-Deti-Runtime-Secret header equals it; without one, every session is refused.
+   */
   constructor(
     private readonly candidatePorts: readonly number[] = DEFAULT_BRIDGE_PORTS,
     logger: Logger = noopLogger,
+    options: { runtimeSecret?: string | undefined } = {},
   ) {
     this.logger = logger.child("cookie-bridge");
+    this.runtimeSecret = options.runtimeSecret?.trim() || undefined;
   }
 
   async start(): Promise<number> {
@@ -165,6 +200,12 @@ export class CookieBridge {
       ...(pendingAccountIds.length > 0 ? { pendingAccountIds } : {}),
       ...(pendingAccounts.length > 0 ? { pendingAccounts } : {}),
     };
+  }
+
+  /** What the discovery endpoints answer: the bridge's own metadata, never an account id, a label or a session. */
+  publicStatus(): BridgeStatus {
+    const { pendingAccountIds: _ids, pendingAccounts: _accounts, ...open } = this.status();
+    return open;
   }
 
   armForSession(
@@ -308,7 +349,7 @@ export class CookieBridge {
     const pathname = (request.url ?? "/").split("?", 1)[0];
     if (request.method === "GET" && (pathname === "/status" || pathname === "/health")) {
       this.sendJson(response, 200, {
-        ...this.status(),
+        ...this.publicStatus(),
         server: SERVER_NAME,
         version: PACKAGE_VERSION,
       });
@@ -317,6 +358,16 @@ export class CookieBridge {
 
     if (request.method !== "POST" || pathname !== "/session") {
       this.sendJson(response, 404, { error: "not_found" });
+      return;
+    }
+
+    // Only Deti itself hands sessions over: the secret it started this process with. Deti Bridge seals a session to
+    // Deti instead of pushing it here, so an extension Origin alone admits nothing.
+    const refusal = sessionRefusal(this.runtimeSecret, request.headers[RUNTIME_SECRET_HEADER]);
+    if (refusal) {
+      request.resume();
+      this.logger.warn("Refused a browser session", { refusal, origin: originKind(origin) });
+      this.sendJson(response, 403, { error: refusal });
       return;
     }
 
@@ -359,7 +410,7 @@ export class CookieBridge {
         });
       }
 
-      this.logger.info("Received session from extension", {
+      this.logger.info("Received session from Deti", {
         accountId: targetAccountId,
         cookieCount: session.cookies.length,
         claimedByWaiter: Boolean(waiter),

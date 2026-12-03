@@ -72,7 +72,7 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
       extensionDirectory: string;
     };
     assert.equal(doctorStructured.server, "deti/muse-ai-mcp");
-    assert.equal(doctorStructured.version, "0.2.0");
+    assert.equal(doctorStructured.version, "0.3.0");
     assert.equal(doctorStructured.dataDir, path.resolve(dir));
     assert.equal(doctorStructured.extensionPresent, true);
 
