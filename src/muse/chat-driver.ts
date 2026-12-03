@@ -344,6 +344,7 @@ export async function submitPrompt(
     newThread?: boolean;
     chatTarget?: string;
     attachmentPaths?: string[];
+    waitForThreadIdMs?: number;
   } = {},
 ): Promise<SubmitOutcome> {
   if (options.newThread) {
@@ -408,9 +409,28 @@ export async function submitPrompt(
     await sleep(400);
   }
 
+  let threadUrl = await resolveCurrentThreadUrl(page, museUrl);
+  if (options.waitForThreadIdMs && options.waitForThreadIdMs > 0) {
+    const threadDeadline = Date.now() + options.waitForThreadIdMs;
+    while (Date.now() < threadDeadline) {
+      threadUrl = await resolveCurrentThreadUrl(page, museUrl);
+      const hasConcreteThread = /\/thread\/[0-9a-f-]{8,}/i.test(threadUrl);
+      const assistantCount = await page.locator(MUSE_SELECTORS.assistantMessage).count().catch(() => 0);
+      const stopCount = await page.locator(MUSE_SELECTORS.stopButton).count().catch(() => 0);
+      if (hasConcreteThread && (assistantCount > beforeAssistantCount || stopCount > 0)) {
+        await sleep(1_500);
+        break;
+      }
+      if (hasConcreteThread && Date.now() + 2_500 >= threadDeadline) {
+        break;
+      }
+      await sleep(350);
+    }
+  }
+
   return {
     beforeAssistantCount,
-    threadUrl: await resolveCurrentThreadUrl(page, museUrl),
+    threadUrl,
   };
 }
 
@@ -795,29 +815,58 @@ export function buildFailureFromErrorText(errorText: string): MuseError {
   return classifyMuseFailure(errorText);
 }
 
-async function clickFirstMatchingControl(page: Page, pattern: RegExp, timeoutMs = 4_000): Promise<boolean> {
-  const candidates = page.locator(
-    'button, [role="menuitem"], [role="tab"], [role="button"], a',
-  );
-  const count = await candidates.count().catch(() => 0);
-  for (let i = 0; i < count; i += 1) {
-    const item = candidates.nth(i);
-    const visible = await item.isVisible().catch(() => false);
-    if (!visible) continue;
-    const text = (await item.innerText().catch(() => "")) || (await item.getAttribute("aria-label").catch(() => "")) || "";
-    if (pattern.test(text.replace(/\s+/g, " ").trim())) {
+async function clickFirstMatchingControl(
+  page: Page,
+  pattern: RegExp,
+  timeoutMs = 4_000,
+  waitMs = 0,
+): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (true) {
+    const candidates = page.locator(
+      'button, [role="menuitem"], [role="tab"], [role="button"], [role="option"], [role="listitem"], a',
+    );
+    const count = await candidates.count().catch(() => 0);
+    for (let i = 0; i < count; i += 1) {
+      const item = candidates.nth(i);
+      const visible = await item.isVisible().catch(() => false);
+      if (!visible) continue;
+      const ariaHidden = await item.getAttribute("aria-hidden").catch(() => null);
+      const dataAriaHidden = await item.getAttribute("data-aria-hidden").catch(() => null);
+      if (ariaHidden === "true" || dataAriaHidden === "true") continue;
+      const text =
+        (await item.innerText().catch(() => "")) ||
+        (await item.getAttribute("aria-label").catch(() => "")) ||
+        "";
+      if (pattern.test(text.replace(/\s+/g, " ").trim())) {
+        await item.scrollIntoViewIfNeeded().catch(() => undefined);
+        await item.click({ timeout: timeoutMs });
+        return true;
+      }
+    }
+
+    const dialogTextMatch = page.locator(MUSE_SELECTORS.dialog).getByText(pattern);
+    const textCount = await dialogTextMatch.count().catch(() => 0);
+    for (let i = 0; i < textCount; i += 1) {
+      const item = dialogTextMatch.nth(i);
+      if (!(await item.isVisible().catch(() => false))) continue;
+      await item.scrollIntoViewIfNeeded().catch(() => undefined);
       await item.click({ timeout: timeoutMs });
       return true;
     }
+
+    if (Date.now() >= deadline) return false;
+    await sleep(250);
   }
-  return false;
 }
 
 async function collectVisibleDialogControls(page: Page): Promise<string[]> {
   return page.evaluate((dialogSel) => {
     const root = document.querySelector(dialogSel) || document.body;
     const items = [
-      ...root.querySelectorAll('button, [role="menuitem"], [role="tab"], [role="button"], a, input, h1, h2, h3'),
+      ...root.querySelectorAll(
+        'button, [role="menuitem"], [role="tab"], [role="button"], [role="checkbox"], [role="switch"], a, input, label, h1, h2, h3',
+      ),
     ];
     const labels: string[] = [];
     for (const el of items) {
@@ -898,12 +947,19 @@ export async function resetMuseOnPage(
   }
 
   const dataControlsPattern = /quyền kiểm soát dữ liệu|kiểm soát dữ liệu|data\s*controls/i;
-  let openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern);
+  let openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 2_500);
   if (!openedDataControls) {
-    const openedSettingsItem = await clickFirstMatchingControl(page, /^(?:cài đặt|settings)$/i);
+    const settingsMenuItem = page.locator('[role="menuitem"]').filter({ hasText: /^(?:cài đặt|settings)$/i });
+    let openedSettingsItem = false;
+    if ((await settingsMenuItem.count().catch(() => 0)) > 0 && (await settingsMenuItem.first().isVisible().catch(() => false))) {
+      await settingsMenuItem.first().click({ timeout: 4_000 });
+      openedSettingsItem = true;
+    } else if (!(await findFirstVisible(page, MUSE_SELECTORS.dialog))) {
+      openedSettingsItem = await clickFirstMatchingControl(page, /^(?:cài đặt|settings)$/i, 4_000, 1_500);
+    }
     if (openedSettingsItem) {
       await sleep(700);
-      openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern);
+      openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 4_000);
     }
   }
 
@@ -916,15 +972,19 @@ export async function resetMuseOnPage(
   const resetFallbackPattern = /đặt lại muse|reset muse/i;
 
   const findResetButton = async () => {
-    const exact = page.getByRole("button", { name: resetPattern });
-    if ((await exact.count().catch(() => 0)) > 0 && (await exact.first().isVisible().catch(() => false))) {
-      return exact.first();
+    const deadline = Date.now() + 4_000;
+    while (true) {
+      const exact = page.getByRole("button", { name: resetPattern });
+      if ((await exact.count().catch(() => 0)) > 0 && (await exact.first().isVisible().catch(() => false))) {
+        return exact.first();
+      }
+      const fuzzy = page.getByRole("button", { name: resetFallbackPattern });
+      if ((await fuzzy.count().catch(() => 0)) > 0 && (await fuzzy.first().isVisible().catch(() => false))) {
+        return fuzzy.first();
+      }
+      if (Date.now() >= deadline) return null;
+      await sleep(250);
     }
-    const fuzzy = page.getByRole("button", { name: resetFallbackPattern });
-    if ((await fuzzy.count().catch(() => 0)) > 0 && (await fuzzy.first().isVisible().catch(() => false))) {
-      return fuzzy.first();
-    }
-    return null;
   };
 
   const resetBtn = await findResetButton();
@@ -949,69 +1009,196 @@ export async function resetMuseOnPage(
     };
   }
 
+  const dialogsBefore = await page.locator(MUSE_SELECTORS.dialog).count().catch(() => 0);
   await resetBtn.click({ timeout: 5_000 });
-  await sleep(700);
 
-  const confirmDialog = page.locator(MUSE_SELECTORS.dialog).last();
-  const confirmInput = confirmDialog
-    .locator('input[type="text"], input:not([type]), textarea')
-    .first();
-  if ((await confirmInput.count().catch(() => 0)) > 0) {
-    await confirmInput.waitFor({ state: "visible", timeout: 5_000 });
-    await confirmInput.click();
-    await confirmInput.fill(targetAgentName);
-    await sleep(300);
-  }
-
-  const confirmButtons = confirmDialog.getByRole("button", {
-    name: /^(?:đặt lại(?:\s+muse)?|reset(?:\s+muse)?|xác nhận|confirm)$/i,
-  });
-  const confirmCount = await confirmButtons.count().catch(() => 0);
-  let clickedConfirm = false;
-  for (let i = confirmCount - 1; i >= 0; i -= 1) {
-    const candidate = confirmButtons.nth(i);
-    if ((await candidate.isVisible().catch(() => false)) && (await candidate.isEnabled().catch(() => false))) {
-      await candidate.click({ timeout: 5_000 });
-      clickedConfirm = true;
+  // Wait explicitly for a confirmation modal or confirmation text input to mount.
+  const confirmInputSelector = 'input[type="text"], input:not([type]), textarea';
+  const modalDeadline = Date.now() + 8_000;
+  let confirmDialog = page.locator(MUSE_SELECTORS.dialog).last();
+  let hasConfirmInput = false;
+  let openedDistinctConfirmDialog = false;
+  while (Date.now() < modalDeadline) {
+    const dialogs = page.locator(MUSE_SELECTORS.dialog);
+    const dialogCount = await dialogs.count().catch(() => 0);
+    if (dialogCount > dialogsBefore) {
+      openedDistinctConfirmDialog = true;
+    }
+    for (let i = dialogCount - 1; i >= 0; i -= 1) {
+      const dlg = dialogs.nth(i);
+      const inp = dlg.locator(confirmInputSelector).first();
+      if ((await inp.count().catch(() => 0)) > 0 && (await inp.isVisible().catch(() => false))) {
+        confirmDialog = dlg;
+        hasConfirmInput = true;
+        break;
+      }
+    }
+    if (hasConfirmInput || openedDistinctConfirmDialog) {
       break;
     }
+    await sleep(250);
   }
 
-  if (!clickedConfirm) {
-    const dialogDump = await page
-      .evaluate((dialogSel) => {
-        const dialogs = [...document.querySelectorAll(dialogSel)].map((dlg, idx) => {
-          const text = (dlg.textContent || "").replace(/\s+/g, " ").trim().slice(0, 300);
-          const inputs = [...dlg.querySelectorAll("input, textarea")].map((el) => ({
-            type: el.getAttribute("type"),
-            placeholder: el.getAttribute("placeholder"),
-            ariaLabel: el.getAttribute("aria-label"),
-            value: (el as HTMLInputElement).value,
-          }));
-          const buttons = [...dlg.querySelectorAll("button")].map((b) => ({
-            text: (b.textContent || b.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim(),
-            disabled: (b as HTMLButtonElement).disabled || b.getAttribute("aria-disabled") === "true",
-          }));
-          return { idx, text, inputs, buttons };
-        });
-        return JSON.stringify(dialogs);
-      }, MUSE_SELECTORS.dialog)
-      .catch(() => "[]");
+  if (!hasConfirmInput && !openedDistinctConfirmDialog) {
     throw new MuseError(
       "ui_changed",
-      "Reset Muse confirmation button did not become enabled after entering the agent name.",
+      "Reset Muse confirmation dialog did not open after clicking 'Reset Muse' / 'Đặt lại Muse'.",
       [
-        `Confirm the agent name matches '${targetAgentName}' or pass agentName explicitly.`,
-        `Dialogs snapshot: ${dialogDump}`,
+        `Visible controls detected: ${controlsFound.slice(0, 12).join(", ") || "none"}`,
+        "Run muse_dump_dom to inspect the current Settings -> Data Controls dialog.",
       ],
     );
   }
 
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    const dialogStillOpen = await confirmDialog.isVisible().catch(() => false);
-    if (!dialogStillOpen) break;
-    await sleep(400);
+  if (hasConfirmInput) {
+    const confirmInput = confirmDialog.locator(confirmInputSelector).first();
+    await confirmInput.waitFor({ state: "visible", timeout: 5_000 });
+    await confirmInput.click();
+    await confirmInput.fill(targetAgentName);
+    await sleep(200);
+    const filledValue = await confirmInput.inputValue().catch(() => "");
+    if (filledValue.trim() !== targetAgentName) {
+      await confirmInput.click();
+      await page.keyboard.press("Control+A").catch(() => undefined);
+      await page.keyboard.press("Delete").catch(() => undefined);
+      await page.keyboard.type(targetAgentName, { delay: 20 });
+      await sleep(250);
+    }
+  }
+
+  // Prefer the dedicated confirmation button label so we never re-click the trigger button.
+  const exactConfirmButtons = confirmDialog.getByRole("button", {
+    name: /^(?:đặt lại|reset|xác nhận|confirm)$/i,
+  });
+  const fallbackConfirmButtons = confirmDialog.getByRole("button", {
+    name: /^(?:đặt lại(?:\s+muse)?|reset(?:\s+muse)?|xác nhận|confirm)$/i,
+  });
+  const confirmButtons =
+    (await exactConfirmButtons.count().catch(() => 0)) > 0
+      ? exactConfirmButtons
+      : openedDistinctConfirmDialog || hasConfirmInput
+        ? fallbackConfirmButtons
+        : exactConfirmButtons;
+
+  const failedResetResponses: Array<{ url: string; status: number }> = [];
+  const onResponse = (response: import("playwright").Response) => {
+    const req = response.request();
+    const method = req.method().toUpperCase();
+    const url = response.url();
+    if (
+      (method === "POST" || method === "DELETE" || method === "PUT") &&
+      /muse\.ai|meta\.ai/i.test(url) &&
+      response.status() >= 400
+    ) {
+      failedResetResponses.push({ url, status: response.status() });
+    }
+  };
+  page.on("response", onResponse);
+
+  let clickedConfirm = false;
+  try {
+    const confirmCount = await confirmButtons.count().catch(() => 0);
+    for (let i = confirmCount - 1; i >= 0; i -= 1) {
+      const candidate = confirmButtons.nth(i);
+      if ((await candidate.isVisible().catch(() => false)) && (await candidate.isEnabled().catch(() => false))) {
+        await candidate.click({ timeout: 5_000 });
+        clickedConfirm = true;
+        break;
+      }
+    }
+
+    if (!clickedConfirm) {
+      const dialogDump = await page
+        .evaluate((dialogSel) => {
+          const dialogs = [...document.querySelectorAll(dialogSel)].map((dlg, idx) => {
+            const text = (dlg.textContent || "").replace(/\s+/g, " ").trim().slice(0, 300);
+            const inputs = [...dlg.querySelectorAll("input, textarea")].map((el) => ({
+              type: el.getAttribute("type"),
+              placeholder: el.getAttribute("placeholder"),
+              ariaLabel: el.getAttribute("aria-label"),
+              value: (el as HTMLInputElement).value,
+            }));
+            const buttons = [...dlg.querySelectorAll("button")].map((b) => ({
+              text: (b.textContent || b.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim(),
+              disabled: (b as HTMLButtonElement).disabled || b.getAttribute("aria-disabled") === "true",
+            }));
+            return { idx, text, inputs, buttons };
+          });
+          return JSON.stringify(dialogs);
+        }, MUSE_SELECTORS.dialog)
+        .catch(() => "[]");
+      throw new MuseError(
+        "ui_changed",
+        "Reset Muse confirmation button did not become enabled after entering the agent name.",
+        [
+          `Confirm the agent name matches '${targetAgentName}' or pass agentName explicitly.`,
+          `Dialogs snapshot: ${dialogDump}`,
+        ],
+      );
+    }
+
+    let dialogClosed = false;
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
+      const dialogStillOpen = await confirmDialog.isVisible().catch(() => false);
+      if (!dialogStillOpen) {
+        dialogClosed = true;
+        break;
+      }
+      await sleep(400);
+    }
+
+    if (!dialogClosed) {
+      throw new MuseError(
+        "ui_changed",
+        "Reset Muse confirmation dialog stayed open after clicking confirm; reset did not complete.",
+        [
+          failedResetResponses.length > 0
+            ? `HTTP error(s) observed during reset: ${failedResetResponses.map((r) => `${r.status} ${r.url}`).join(", ")}`
+            : "Verify the agent name matches the active Muse agent name and retry.",
+        ],
+      );
+    }
+
+    if (failedResetResponses.length > 0) {
+      throw new MuseError(
+        "generation_failed",
+        `Reset Muse API returned HTTP error (${failedResetResponses[0]!.status}).`,
+        [`Failed endpoint(s): ${failedResetResponses.map((r) => `${r.status} ${r.url}`).join(", ")}`],
+      );
+    }
+  } finally {
+    page.off("response", onResponse);
+  }
+
+  await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
+  await sleep(2_000);
+
+  // Wait for the freshly reset Muse container to finish rebooting (past transient
+  // AsyncSocketException errors) WHILE STILL on the active proxy/locale session so
+  // the new Muse agent initializes under the target region before the browser closes.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await page
+      .goto(museUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS })
+      .catch(() => undefined);
+    const hasTransientError = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || "").trim();
+        return (
+          text.length === 0 ||
+          /AsyncSocketException|Connection reset by peer|ERR_CONNECTION_RESET|502 Bad Gateway|503 Service Unavailable/i.test(
+            text.slice(0, 300),
+          )
+        );
+      })
+      .catch(() => true);
+    if (!hasTransientError) {
+      const ready = await waitForHydratedChat(page, 15_000)
+        .then(() => true)
+        .catch(() => false);
+      if (ready) break;
+    }
+    await sleep(3_500);
   }
 
   await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);

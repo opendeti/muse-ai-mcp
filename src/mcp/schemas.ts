@@ -243,6 +243,7 @@ export const doctorOutputSchema = z.object({
   extensionPresent: z.boolean(),
   proxyConfigured: z.boolean(),
   proxy: z.string().optional(),
+  videoProxy: z.string().optional(),
   bridge: bridgeStatusOutputSchema.optional(),
   session: z.object({
     hasAccount: z.boolean(),
@@ -265,6 +266,7 @@ export const accountSummaryItemSchema = z.object({
   lastVerifiedAt: z.string().optional(),
   browserMode: z.string(),
   proxy: z.string().optional(),
+  videoProxy: z.string().optional(),
 });
 
 export const accountStatusOutputSchema = z.object({
@@ -319,6 +321,9 @@ export const accountProxyOutputSchema = z.object({
   proxy: z.string().optional(),
   envProxy: z.string().optional(),
   effectiveProxy: z.string().optional(),
+  videoProxy: z.string().optional(),
+  envVideoProxy: z.string().optional(),
+  effectiveVideoProxy: z.string().optional(),
   cleared: z.boolean(),
   message: z.string(),
 });

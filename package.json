@@ -1,6 +1,6 @@
 {
   "name": "@deti/muse-ai-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Deti plugin and stdio MCP server for Meta Muse (https://muse.ai) chat, Hatch agent tasks, image generation, and video generation via isolated Chromium sessions.",
   "type": "module",
   "main": "dist/index.js",
@@ -12,10 +12,13 @@
   },
   "files": [
     "deti-plugin.json",
+    "SKILL.md",
+    "SKILL.vi.md",
     "dist",
     "icons",
     "guides",
     "README.md",
+    "CHANGELOG.md",
     "CLAUDE.md"
   ],
   "engines": {

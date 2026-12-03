@@ -32,7 +32,7 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
   });
 
   const server = createMuseMcpServer({ muse });
-  const client = new Client({ name: "muse-test-client", version: "0.1.0" });
+  const client = new Client({ name: "muse-test-client", version: "0.2.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   await server.connect(serverTransport);
@@ -66,11 +66,13 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
     assert.equal(doctor.isError, undefined);
     const doctorStructured = doctor.structuredContent as {
       server: string;
+      version: string;
       dataDir: string;
       extensionPresent: boolean;
       extensionDirectory: string;
     };
     assert.equal(doctorStructured.server, "deti/muse-ai-mcp");
+    assert.equal(doctorStructured.version, "0.2.0");
     assert.equal(doctorStructured.dataDir, path.resolve(dir));
     assert.equal(doctorStructured.extensionPresent, true);
 

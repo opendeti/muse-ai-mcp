@@ -10,6 +10,7 @@ import {
   errorResult,
   jobOutputSchema,
   optionalAccountIdSchema,
+  optionalProxySchema,
   outputDirSchema,
   structuredOk,
   toJobStructuredOutput,
@@ -94,6 +95,9 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
         chat: z.string().max(300).optional().describe("Optional existing chat thread to continue."),
         newThread: z.boolean().default(true).describe("Start a fresh thread by default for clean generation."),
         accountId: optionalAccountIdSchema,
+        proxy: optionalProxySchema.describe(
+          "Optional proxy URL used ONLY while submitting the video prompt (polling and downloading the resulting MP4 stay direct). Falls back to the account's saved videoProxy.",
+        ),
       },
       outputSchema: jobOutputSchema,
       annotations: {
@@ -121,6 +125,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             newThread: input.chat ? false : input.newThread,
             ...(input.chat ? { chatTarget: input.chat } : {}),
             ...(input.fileName ? { fileName: input.fileName } : {}),
+            ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
           },
           {
             maxCallMs: MAX_MCP_TOOL_CALL_SECONDS * 1_000,

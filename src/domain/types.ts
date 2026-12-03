@@ -53,6 +53,7 @@ export interface AccountRecord {
   cdpUrl?: string;
   browserExecutablePath?: string;
   proxy?: string;
+  videoProxy?: string;
 }
 
 export interface AccountsFile {
@@ -66,6 +67,7 @@ export interface AccountOptions {
   cdpUrl?: string;
   browserExecutablePath?: string;
   proxy?: string;
+  videoProxy?: string;
 }
 
 export type JobKind = "chat" | "image" | "video";
@@ -120,6 +122,7 @@ export interface MuseJobRequest {
   outputDirectory: string;
   download: boolean;
   fileName?: string;
+  proxy?: string;
 }
 
 export interface MuseJob {
@@ -186,6 +189,7 @@ export interface DoctorReport {
   extensionPresent: boolean;
   proxyConfigured: boolean;
   proxy?: string;
+  videoProxy?: string;
   bridge?: BridgeStatus;
   session: {
     hasAccount: boolean;
@@ -208,6 +212,7 @@ export interface AccountSummaryItem {
   lastVerifiedAt?: string;
   browserMode: BrowserMode;
   proxy?: string;
+  videoProxy?: string;
 }
 
 export interface AccountStatusReport {
@@ -255,6 +260,9 @@ export interface AccountProxyResult {
   proxy?: string;
   envProxy?: string;
   effectiveProxy?: string;
+  videoProxy?: string;
+  envVideoProxy?: string;
+  effectiveVideoProxy?: string;
   cleared: boolean;
   message: string;
 }

@@ -124,10 +124,13 @@ export function registerAccountTools(server: McpServer, muse: MuseService): void
     {
       title: "Configure Muse AI Account Proxy",
       description:
-        "Inspect, set, or clear the HTTP/HTTPS/SOCKS proxy used by Chromium for a Muse AI account. Omit proxy to inspect current config, or pass 'none' / '' to clear.",
+        "Inspect, set, or clear proxies for a Muse AI account: 'proxy' routes all traffic, while 'videoProxy' routes ONLY video prompt submission and Reset Muse (keeping chat, image generation, video result polling, and media downloads direct). Omit both to inspect, or pass 'none' / '' to clear.",
       inputSchema: {
         accountId: optionalAccountIdSchema,
         proxy: optionalProxySchema,
+        videoProxy: optionalProxySchema.describe(
+          "Optional proxy URL used ONLY when submitting video prompts (muse_generate_video) and running muse_reset_muse; polling and downloading video results remain direct.",
+        ),
       },
       outputSchema: accountProxyOutputSchema,
       annotations: {
@@ -137,11 +140,12 @@ export function registerAccountTools(server: McpServer, muse: MuseService): void
         openWorldHint: false,
       },
     },
-    async ({ accountId, proxy }) => {
+    async ({ accountId, proxy, videoProxy }) => {
       try {
         const result = await muse.setAccountProxy({
           ...(accountId ? { accountId } : {}),
           ...(proxy !== undefined ? { proxy } : {}),
+          ...(videoProxy !== undefined ? { videoProxy } : {}),
         });
         return structuredOk({ ...result });
       } catch (error) {

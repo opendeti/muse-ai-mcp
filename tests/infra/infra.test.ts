@@ -185,6 +185,14 @@ test("MuseStore and BrowserManager resolve proxy precedence cleanly", async () =
     const cleared = await store.setAccountProxy("default", "none");
     assert.equal(cleared.proxy, undefined);
     assert.equal(managers.resolveProxyForAccount(cleared)?.maskedUrl, "http://***@127.0.0.1:8888");
+
+    const withVideoProxy = await store.setAccountProxy("default", undefined, {
+      videoProxy: "127.0.0.1:10000:viduser:vidpass",
+    });
+    assert.equal(withVideoProxy.proxy, undefined);
+    assert.equal(withVideoProxy.videoProxy, "http://viduser:vidpass@127.0.0.1:10000");
+    assert.equal(managers.resolveVideoProxyForAccount(withVideoProxy)?.maskedUrl, "http://***@127.0.0.1:10000");
+    assert.equal(managers.resolveVideoProxyForAccount(withVideoProxy, "direct"), undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -207,7 +215,11 @@ test("BrowserManager routes Chromium through authenticated HTTP proxy via CDP", 
     return;
   }
 
+  let seenAcceptLanguage = "";
+  let seenUserAgent = "";
   const targetServer = createServer((req, res) => {
+    seenAcceptLanguage = String(req.headers["accept-language"] ?? "");
+    seenUserAgent = String(req.headers["user-agent"] ?? "");
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<html><title>PROXY_OK_${req.url}</title><body>ok</body></html>`);
   });
@@ -235,8 +247,14 @@ test("BrowserManager routes Chromium through authenticated HTTP proxy via CDP", 
     proxiedHostSeen = targetUrl.host;
 
     const upstream = net.connect(targetPort, "127.0.0.1", () => {
+      const forwardedHeaders = [
+        `Host: ${targetUrl.host}`,
+        ...(req.headers["accept-language"] ? [`Accept-Language: ${req.headers["accept-language"]}`] : []),
+        ...(req.headers["user-agent"] ? [`User-Agent: ${req.headers["user-agent"]}`] : []),
+        "Connection: close",
+      ].join("\r\n");
       upstream.write(
-        `${req.method} ${targetUrl.pathname}${targetUrl.search} HTTP/1.1\r\nHost: ${targetUrl.host}\r\nConnection: close\r\n\r\n`,
+        `${req.method} ${targetUrl.pathname}${targetUrl.search} HTTP/1.1\r\n${forwardedHeaders}\r\n\r\n`,
       );
       upstream.pipe(res.socket!);
     });
@@ -276,9 +294,20 @@ test("BrowserManager routes Chromium through authenticated HTTP proxy via CDP", 
     timeout: 15_000,
   });
   const title = await page.title();
+  const runtimeLocale = await page.evaluate(() => ({
+    language: navigator.language,
+    languages: [...navigator.languages],
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    userAgent: navigator.userAgent,
+  }));
   assert.equal(proxyAuthSeen, true);
   assert.equal(proxiedHostSeen, `muse-proxy-test.invalid:${targetPort}`);
   assert.equal(title, "PROXY_OK_/hello");
+  assert.equal(seenAcceptLanguage, "en-US,en;q=0.9");
+  assert.equal(/HeadlessChrome/i.test(seenUserAgent), false);
+  assert.equal(runtimeLocale.language, "en-US");
+  assert.equal(runtimeLocale.timezone, "America/New_York");
+  assert.equal(/HeadlessChrome/i.test(runtimeLocale.userAgent), false);
 });
 
 test("Muse multi-account: store selection, CookieBridge multi-session waiters, and parallel dispatch across accounts", async (context) => {
@@ -353,7 +382,9 @@ test("Muse multi-account: store selection, CookieBridge multi-session waiters, a
   };
   const fakeBrowsers = {
     resolveProxyForAccount: () => undefined,
+    resolveVideoProxyForAccount: () => undefined,
     getDefaultProxyConfig: () => undefined,
+    getDefaultVideoProxyConfig: () => undefined,
     pageFor: async () => fakePage,
     closeProfileSessions: async () => undefined,
     runExclusive: async (accId: string, fn: () => Promise<unknown>) => {

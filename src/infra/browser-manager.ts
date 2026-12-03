@@ -50,7 +50,11 @@ export interface BrowserManagerOptions {
   headlessPolicy?: HeadlessPolicy;
   browserExecutable?: string;
   defaultProxy?: string;
+  defaultVideoProxy?: string;
   defaultProxyBypass?: string;
+  locale?: string;
+  acceptLanguage?: string;
+  timezone?: string;
   logger?: Logger;
 }
 
@@ -162,8 +166,10 @@ async function launchBrowserProcess(
   executablePath: string,
   args: string[],
   visibility: BrowserLaunchVisibility,
+  extraEnv: Record<string, string> = {},
 ): Promise<LaunchedBrowserProcess> {
   const headless = visibility === "headless";
+  const mergedEnv = { ...process.env, ...extraEnv };
   if (process.platform === "win32" && !headless) {
     try {
       const argString = args.map(quoteWinArg).join(" ");
@@ -180,7 +186,7 @@ async function launchBrowserProcess(
           timeout: 15_000,
           windowsHide: true,
           env: {
-            ...process.env,
+            ...mergedEnv,
             DETI_MUSE_CHROME_EXE: executablePath,
             DETI_MUSE_CHROME_ARGS: argString,
           },
@@ -198,6 +204,7 @@ async function launchBrowserProcess(
   const child = spawn(executablePath, args, {
     stdio: "ignore",
     windowsHide: headless,
+    env: mergedEnv,
   });
   return {
     child,
@@ -321,7 +328,11 @@ export class BrowserManager {
   private readonly headlessPolicy: HeadlessPolicy;
   private readonly browserExecutable: string | undefined;
   private readonly defaultProxy: string | undefined;
+  private readonly defaultVideoProxy: string | undefined;
   private readonly defaultProxyBypass: string | undefined;
+  private readonly locale: string;
+  private readonly acceptLanguage: string;
+  private readonly timezone: string;
   private readonly logger: Logger;
 
   constructor(
@@ -332,7 +343,11 @@ export class BrowserManager {
     this.headlessPolicy = options.headlessPolicy ?? "auto";
     this.browserExecutable = options.browserExecutable;
     this.defaultProxy = options.defaultProxy?.trim() || undefined;
+    this.defaultVideoProxy = options.defaultVideoProxy?.trim() || undefined;
     this.defaultProxyBypass = options.defaultProxyBypass?.trim() || undefined;
+    this.locale = options.locale?.trim() || "en-US";
+    this.acceptLanguage = options.acceptLanguage?.trim() || `${this.locale},en;q=0.9`;
+    this.timezone = options.timezone?.trim() || "America/New_York";
     this.logger = (options.logger ?? noopLogger).child("browser");
   }
 
@@ -360,6 +375,47 @@ export class BrowserManager {
 
   getDefaultProxyConfig(): ParsedProxyConfig | undefined {
     return this.resolveProxyForAccount(undefined, undefined);
+  }
+
+  getDefaultVideoProxyConfig(): ParsedProxyConfig | undefined {
+    if (this.defaultVideoProxy !== undefined) {
+      return isExplicitNoProxy(this.defaultVideoProxy)
+        ? undefined
+        : parseProxyConfig(this.defaultVideoProxy, this.defaultProxyBypass);
+    }
+    return undefined;
+  }
+
+  resolveVideoProxyForAccount(
+    account?: Pick<AccountRecord, "proxy" | "videoProxy">,
+    overrideProxy?: string,
+  ): ParsedProxyConfig | undefined {
+    if (overrideProxy !== undefined) {
+      return isExplicitNoProxy(overrideProxy)
+        ? undefined
+        : parseProxyConfig(overrideProxy, this.defaultProxyBypass);
+    }
+    if (account?.videoProxy !== undefined) {
+      return isExplicitNoProxy(account.videoProxy)
+        ? undefined
+        : parseProxyConfig(account.videoProxy, this.defaultProxyBypass);
+    }
+    if (account?.proxy !== undefined) {
+      return isExplicitNoProxy(account.proxy)
+        ? undefined
+        : parseProxyConfig(account.proxy, this.defaultProxyBypass);
+    }
+    if (this.defaultVideoProxy !== undefined) {
+      return isExplicitNoProxy(this.defaultVideoProxy)
+        ? undefined
+        : parseProxyConfig(this.defaultVideoProxy, this.defaultProxyBypass);
+    }
+    if (this.defaultProxy !== undefined) {
+      return isExplicitNoProxy(this.defaultProxy)
+        ? undefined
+        : parseProxyConfig(this.defaultProxy, this.defaultProxyBypass);
+    }
+    return undefined;
   }
 
   private sessionFile(accountId: string): string {
@@ -431,24 +487,30 @@ export class BrowserManager {
           const endpoint = `http://127.0.0.1:${port}`;
           const headless = shouldLaunchHeadless(this.headlessPolicy, account, options.forceVisible);
           const visibility: BrowserLaunchVisibility = headless ? "headless" : options.visibility ?? "background";
+          const acceptLanguageList = this.cdpAcceptLanguageList();
           const args = [
             `--remote-debugging-port=${port}`,
             `--user-data-dir=${this.store.profileDir(accountId)}`,
             "--profile-directory=Default",
             "--no-first-run",
             "--no-default-browser-check",
+            `--lang=${this.locale}`,
+            `--accept-lang=${acceptLanguageList}`,
             "--disable-blink-features=AutomationControlled",
             "--disable-features=Translate,OptimizationGuideModelDownloading",
-            ...(effectiveProxy ? [`--proxy-server=${effectiveProxy.server}`] : []),
+            ...(effectiveProxy
+              ? [
+                  `--proxy-server=${effectiveProxy.server}`,
+                  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                ]
+              : []),
             ...(effectiveProxy?.bypass ? [`--proxy-bypass-list=${effectiveProxy.bypass}`] : []),
             ...(headless
               ? ["--headless=new"]
               : visibility === "background"
                 ? ["--new-window", "--start-minimized", "--window-position=100,60", "--window-size=1200,860"]
                 : ["--new-window", "--window-position=100,60", "--window-size=1200,860"]),
-            effectiveProxy?.username !== undefined || effectiveProxy?.password !== undefined
-              ? "about:blank"
-              : this.museUrl,
+            "about:blank",
           ];
 
           this.logger.info("Launching managed browser", {
@@ -456,9 +518,13 @@ export class BrowserManager {
             port,
             headless,
             visibility,
+            locale: this.locale,
+            timezone: this.timezone,
             ...(effectiveProxy ? { proxy: effectiveProxy.maskedUrl } : {}),
           });
-          const launched = await launchBrowserProcess(executablePath, args, visibility);
+          const launched = await launchBrowserProcess(executablePath, args, visibility, {
+            TZ: this.timezone,
+          });
 
           let browser: Browser | undefined;
           try {
@@ -478,6 +544,7 @@ export class BrowserManager {
           if (effectiveProxy) {
             await this.attachProxyAuth(context, effectiveProxy);
           }
+          await this.attachRequestHeadersAndLocale(browser, context);
 
           const page = await this.pickOrCreateMusePage(context);
           this.preparePage(page);
@@ -692,6 +759,7 @@ export class BrowserManager {
       if (effectiveProxy) {
         await this.attachProxyAuth(context, effectiveProxy);
       }
+      await this.attachRequestHeadersAndLocale(browser, context);
       const page = await this.pickOrCreateMusePage(context);
       this.preparePage(page);
       this.handles.set(accountId, {
@@ -747,6 +815,145 @@ export class BrowserManager {
       void attachPage(page);
     });
     await Promise.all(context.pages().map((page) => attachPage(page)));
+  }
+
+  private async attachRequestHeadersAndLocale(browser: Browser, context: BrowserContext): Promise<void> {
+    let cleanUserAgent: string | undefined;
+    let userAgentMetadata:
+      | {
+          brands: Array<{ brand: string; version: string }>;
+          fullVersionList: Array<{ brand: string; version: string }>;
+          fullVersion: string;
+          platform: string;
+          platformVersion: string;
+          architecture: string;
+          model: string;
+          mobile: boolean;
+          bitness: string;
+        }
+      | undefined;
+
+    try {
+      const browserCdp = await browser.newBrowserCDPSession();
+      const versionInfo = (await browserCdp.send("Browser.getVersion")) as {
+        userAgent?: string;
+        product?: string;
+      };
+      const rawUa = versionInfo.userAgent ?? "";
+      if (rawUa) {
+        cleanUserAgent = rawUa.replace(/\bHeadlessChrome\//g, "Chrome/");
+        const versionMatch = cleanUserAgent.match(/\bChrome\/(\d+)\.(\d+\.\d+\.\d+)/);
+        const major = versionMatch?.[1];
+        const fullVersion = versionMatch ? `${versionMatch[1]}.${versionMatch[2]}` : undefined;
+        if (major && fullVersion) {
+          const platformName =
+            process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
+          const platformVersion = process.platform === "win32" ? "15.0.0" : process.platform === "darwin" ? "14.0.0" : "6.0.0";
+          userAgentMetadata = {
+            brands: [
+              { brand: "Chromium", version: major },
+              { brand: "Google Chrome", version: major },
+              { brand: "Not:A-Brand", version: "24" },
+            ],
+            fullVersionList: [
+              { brand: "Chromium", version: fullVersion },
+              { brand: "Google Chrome", version: fullVersion },
+              { brand: "Not:A-Brand", version: "24.0.0.0" },
+            ],
+            fullVersion,
+            platform: platformName,
+            platformVersion,
+            architecture: process.arch === "arm64" ? "arm" : "x86",
+            model: "",
+            mobile: false,
+            bitness: "64",
+          };
+        }
+      }
+    } catch {
+      // Non-fatal: still apply Accept-Language / locale / timezone overrides below.
+    }
+
+    const navigatorPlatform =
+      process.platform === "win32" ? "Win32" : process.platform === "darwin" ? "MacIntel" : "Linux x86_64";
+    const cdpAcceptLanguage = this.cdpAcceptLanguageList();
+    const attached = new WeakSet<Page>();
+
+    const applyToPage = async (page: Page): Promise<void> => {
+      if (attached.has(page) || page.isClosed()) return;
+      attached.add(page);
+      try {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Network.enable").catch(() => undefined);
+        await cdp
+          .send("Network.setExtraHTTPHeaders", {
+            headers: {
+              "Accept-Language": this.acceptLanguage,
+            },
+          })
+          .catch(() => undefined);
+        if (cleanUserAgent) {
+          await cdp
+            .send("Emulation.setUserAgentOverride", {
+              userAgent: cleanUserAgent,
+              acceptLanguage: cdpAcceptLanguage,
+              platform: navigatorPlatform,
+              ...(userAgentMetadata ? { userAgentMetadata } : {}),
+            })
+            .catch(() => undefined);
+        }
+        await cdp.send("Emulation.setLocaleOverride", { locale: this.locale }).catch(() => undefined);
+        await cdp.send("Emulation.setTimezoneOverride", { timezoneId: this.timezone }).catch(() => undefined);
+      } catch (error) {
+        this.logger.warn("Could not apply CDP locale/header overrides", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
+    context.on("page", (page) => {
+      void applyToPage(page);
+    });
+    await Promise.all(context.pages().map((page) => applyToPage(page)));
+    await this.normalizeMetaLocaleCookies(context);
+  }
+
+  private cdpAcceptLanguageList(): string {
+    const cleaned = this.acceptLanguage
+      .split(",")
+      .map((part) => part.split(";")[0]?.trim())
+      .filter(Boolean)
+      .join(",");
+    return cleaned || this.locale;
+  }
+
+  private async normalizeMetaLocaleCookies(context: BrowserContext): Promise<void> {
+    const cookieLocale = this.locale.replace("-", "_");
+    try {
+      const existing = await context.cookies(["https://muse.ai", "https://meta.ai", "https://www.facebook.com"]);
+      const toUpdate = existing.filter(
+        (cookie) => cookie.name.toLowerCase() === "locale" && cookie.value !== cookieLocale,
+      );
+      if (toUpdate.length === 0) return;
+      await context.addCookies(
+        toUpdate.map((cookie) => ({
+          name: cookie.name,
+          value: cookieLocale,
+          domain: cookie.domain,
+          path: cookie.path || "/",
+          secure: cookie.secure,
+          httpOnly: cookie.httpOnly,
+          sameSite: cookie.sameSite,
+          ...(cookie.expires && cookie.expires > 0 ? { expires: cookie.expires } : {}),
+        })),
+      );
+      this.logger.info("Normalized Meta locale cookies", {
+        count: toUpdate.length,
+        locale: cookieLocale,
+      });
+    } catch {
+      // Non-fatal.
+    }
   }
 
   private async pickOrCreateMusePage(context: BrowserContext): Promise<Page> {

@@ -18,6 +18,24 @@ export async function navigateToMuse(page: Page, museUrl: string): Promise<void>
       waitUntil: "domcontentloaded",
       timeout: PAGE_NAVIGATION_TIMEOUT_MS,
     });
+    return;
+  }
+
+  const needsReload = await page
+    .evaluate(() => {
+      const text = (document.body?.innerText || "").trim();
+      if (!text) return true;
+      return /AsyncSocketException|Connection reset by peer|ERR_CONNECTION_RESET|502 Bad Gateway|503 Service Unavailable/i.test(
+        text.slice(0, 300),
+      );
+    })
+    .catch(() => true);
+
+  if (needsReload) {
+    await page.goto(museUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: PAGE_NAVIGATION_TIMEOUT_MS,
+    });
   }
 }
 

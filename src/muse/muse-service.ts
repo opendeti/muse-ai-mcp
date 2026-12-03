@@ -142,6 +142,7 @@ export class MuseService {
   private buildAccountSummaries(file: AccountsFile): AccountSummaryItem[] {
     return file.accounts.map((item) => {
       const maskedProxy = maskProxyForDisplay(item.proxy);
+      const maskedVideoProxy = maskProxyForDisplay(item.videoProxy);
       return {
         id: item.id,
         label: item.label,
@@ -153,6 +154,7 @@ export class MuseService {
         ...(item.lastVerifiedAt ? { lastVerifiedAt: item.lastVerifiedAt } : {}),
         browserMode: item.browserMode,
         ...(maskedProxy ? { proxy: maskedProxy } : {}),
+        ...(maskedVideoProxy ? { videoProxy: maskedVideoProxy } : {}),
       };
     });
   }
@@ -223,6 +225,7 @@ export class MuseService {
     }
 
     const effectiveProxy = this.browsers.resolveProxyForAccount(defaultAccount);
+    const effectiveVideoProxy = this.browsers.resolveVideoProxyForAccount(defaultAccount);
     const bridge = this.cookieBridge?.status();
 
     return {
@@ -247,8 +250,9 @@ export class MuseService {
       ffprobeAvailable,
       extensionDirectory: this.extensionDirectory,
       extensionPresent,
-      proxyConfigured: Boolean(effectiveProxy),
+      proxyConfigured: Boolean(effectiveProxy || effectiveVideoProxy),
       ...(effectiveProxy ? { proxy: effectiveProxy.maskedUrl } : {}),
+      ...(effectiveVideoProxy ? { videoProxy: effectiveVideoProxy.maskedUrl } : {}),
       ...(bridge ? { bridge } : {}),
       session: {
         hasAccount: accountsFile.accounts.length > 0,
@@ -484,45 +488,89 @@ export class MuseService {
     return { ...result, bridgePort };
   }
 
-  async setAccountProxy(options: { accountId?: string; proxy?: string } = {}): Promise<AccountProxyResult> {
+  async setAccountProxy(
+    options: { accountId?: string; proxy?: string; videoProxy?: string } = {},
+  ): Promise<AccountProxyResult> {
     const file = await this.store.listAccounts();
     const targetId = options.accountId
       ? validateAccountId(options.accountId)
       : file.defaultAccountId ?? DEFAULT_ACCOUNT_ID;
 
     const envProxyConfig = this.browsers.getDefaultProxyConfig();
-    if (options.proxy === undefined) {
+    const envVideoProxyConfig = this.browsers.getDefaultVideoProxyConfig();
+    if (options.proxy === undefined && options.videoProxy === undefined) {
       const existing = file.accounts.find((item) => item.id === targetId);
       const accountProxy = maskProxyForDisplay(existing?.proxy);
+      const accountVideoProxy = maskProxyForDisplay(existing?.videoProxy);
       const effective = this.browsers.resolveProxyForAccount(existing);
+      const effectiveVideo = this.browsers.resolveVideoProxyForAccount(existing);
+      const summaryParts: string[] = [];
+      summaryParts.push(
+        effective
+          ? `default proxy: ${effective.maskedUrl}`
+          : "default connection: direct (no proxy)",
+      );
+      if (effectiveVideo && effectiveVideo.maskedUrl !== effective?.maskedUrl) {
+        summaryParts.push(`video-submit/reset proxy: ${effectiveVideo.maskedUrl}`);
+      }
       return {
         accountId: targetId,
         ...(accountProxy ? { proxy: accountProxy } : {}),
         ...(envProxyConfig ? { envProxy: envProxyConfig.maskedUrl } : {}),
         ...(effective ? { effectiveProxy: effective.maskedUrl } : {}),
+        ...(accountVideoProxy ? { videoProxy: accountVideoProxy } : {}),
+        ...(envVideoProxyConfig ? { envVideoProxy: envVideoProxyConfig.maskedUrl } : {}),
+        ...(effectiveVideo ? { effectiveVideoProxy: effectiveVideo.maskedUrl } : {}),
         cleared: false,
-        message: effective
-          ? `Muse AI account '${targetId}' is using proxy ${effective.maskedUrl}.`
-          : `Muse AI account '${targetId}' has no proxy configured (direct connection).`,
+        message: `Muse AI account '${targetId}' proxy config — ${summaryParts.join("; ")}.`,
       };
     }
 
-    const cleared = isExplicitNoProxy(options.proxy);
-    const parsed = cleared ? undefined : parseProxyConfig(options.proxy);
-    const updated = await this.store.setAccountProxy(targetId, options.proxy);
-    await this.browsers.closeProfileSessions(targetId);
+    const clearedProxy = options.proxy !== undefined && isExplicitNoProxy(options.proxy);
+    const clearedVideoProxy = options.videoProxy !== undefined && isExplicitNoProxy(options.videoProxy);
+    const parsedProxy =
+      options.proxy !== undefined && !clearedProxy ? parseProxyConfig(options.proxy) : undefined;
+    const parsedVideoProxy =
+      options.videoProxy !== undefined && !clearedVideoProxy ? parseProxyConfig(options.videoProxy) : undefined;
+    const updated = await this.store.setAccountProxy(targetId, options.proxy, {
+      ...(options.videoProxy !== undefined ? { videoProxy: options.videoProxy } : {}),
+    });
+    if (options.proxy !== undefined) {
+      await this.browsers.closeProfileSessions(targetId);
+    }
 
     const accountProxy = maskProxyForDisplay(updated.proxy);
+    const accountVideoProxy = maskProxyForDisplay(updated.videoProxy);
     const effective = this.browsers.resolveProxyForAccount(updated);
+    const effectiveVideo = this.browsers.resolveVideoProxyForAccount(updated);
+    const details: string[] = [];
+    if (options.proxy !== undefined) {
+      details.push(
+        parsedProxy
+          ? `saved default proxy ${parsedProxy.maskedUrl} and reset active browser session`
+          : `cleared default proxy${envProxyConfig ? ` (falls back to MUSE_MCP_PROXY: ${envProxyConfig.maskedUrl})` : ""}`,
+      );
+    }
+    if (options.videoProxy !== undefined) {
+      details.push(
+        parsedVideoProxy
+          ? `saved video-submit/reset proxy ${parsedVideoProxy.maskedUrl} (polling & downloads stay direct)`
+          : `cleared video-submit/reset proxy${envVideoProxyConfig ? ` (falls back to MUSE_MCP_VIDEO_PROXY: ${envVideoProxyConfig.maskedUrl})` : ""}`,
+      );
+    }
     return {
       accountId: targetId,
       ...(accountProxy ? { proxy: accountProxy } : {}),
       ...(envProxyConfig ? { envProxy: envProxyConfig.maskedUrl } : {}),
       ...(effective ? { effectiveProxy: effective.maskedUrl } : {}),
-      cleared,
-      message: parsed
-        ? `Saved proxy ${parsed.maskedUrl} for Muse AI account '${targetId}' and reset active browser session.`
-        : `Cleared saved proxy for Muse AI account '${targetId}'${envProxyConfig ? ` (falls back to MUSE_MCP_PROXY: ${envProxyConfig.maskedUrl})` : ""}.`,
+      ...(accountVideoProxy ? { videoProxy: accountVideoProxy } : {}),
+      ...(envVideoProxyConfig ? { envVideoProxy: envVideoProxyConfig.maskedUrl } : {}),
+      ...(effectiveVideo ? { effectiveVideoProxy: effectiveVideo.maskedUrl } : {}),
+      cleared: Boolean(
+        (options.proxy !== undefined && clearedProxy) ||
+          (options.videoProxy !== undefined && clearedVideoProxy),
+      ),
+      message: `Updated Muse AI account '${targetId}': ${details.join("; ")}.`,
     };
   }
 
@@ -535,14 +583,18 @@ export class MuseService {
     return this.withReservedAccount(
       { ...(options.accountId ? { accountId: options.accountId } : {}), preferLeastLoaded: false },
       async (account) => {
-        const effectiveProxy = this.browsers.resolveProxyForAccount(account, options.proxy);
+        const effectiveProxy = this.browsers.resolveVideoProxyForAccount(account, options.proxy);
         const dryRun = Boolean(options.dryRun);
 
         return this.browsers.runExclusive(account.id, async () => {
           try {
             const page = await this.browsers.pageFor(
               account.id,
-              options.proxy !== undefined ? { proxy: options.proxy } : {},
+              effectiveProxy
+                ? { proxy: effectiveProxy.normalizedUrl }
+                : options.proxy !== undefined
+                  ? { proxy: options.proxy }
+                  : {},
             );
             await requireMuseSession(page, this.museUrl);
             const outcome = await resetMuseOnPage(page, this.museUrl, {
@@ -563,7 +615,7 @@ export class MuseService {
                 : `Muse AI agent '${outcome.agentName}' was reset${proxyLabel}.`,
             };
           } finally {
-            if (!dryRun || options.proxy !== undefined) {
+            if (!dryRun || effectiveProxy !== undefined || options.proxy !== undefined) {
               await this.browsers.closeProfileSessions(account.id);
             }
           }
@@ -659,15 +711,37 @@ export class MuseService {
       await this.store.saveJob(job);
 
       const effectivePrompt = formatMusePrompt(request);
+      const submitProxy =
+        request.kind === "video"
+          ? this.browsers.resolveVideoProxyForAccount(account, request.proxy)
+          : this.browsers.resolveProxyForAccount(account, request.proxy);
+      const pollProxy = this.browsers.resolveProxyForAccount(account);
+      const splitSubmitProxy = Boolean(submitProxy && submitProxy.cacheKey !== pollProxy?.cacheKey);
 
       const submitOutcome = await this.browsers.runExclusive(account.id, async () => {
-        const page = await this.browsers.pageFor(account.id);
-        await requireMuseSession(page, this.museUrl);
-        return submitPrompt(page, this.museUrl, effectivePrompt, {
-          ...(request.newThread !== undefined ? { newThread: request.newThread } : {}),
-          ...(request.chatTarget ? { chatTarget: request.chatTarget } : {}),
-          ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}),
-        });
+        try {
+          const page = await this.browsers.pageFor(
+            account.id,
+            submitProxy
+              ? { proxy: submitProxy.normalizedUrl }
+              : request.proxy !== undefined
+                ? { proxy: request.proxy }
+                : {},
+          );
+          await requireMuseSession(page, this.museUrl);
+          return await submitPrompt(page, this.museUrl, effectivePrompt, {
+            ...(request.newThread !== undefined ? { newThread: request.newThread } : {}),
+            ...(request.chatTarget ? { chatTarget: request.chatTarget } : {}),
+            ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}),
+            ...(splitSubmitProxy ? { waitForThreadIdMs: 18_000 } : {}),
+          });
+        } finally {
+          if (splitSubmitProxy) {
+            // Immediately release the proxied browser once the video prompt is accepted
+            // so polling and downloading the video happen directly without proxy bandwidth.
+            await this.browsers.closeProfileSessions(account.id);
+          }
+        }
       });
 
       job.status = "running";
@@ -681,6 +755,7 @@ export class MuseService {
         submitOutcome.beforeAssistantCount,
         options.onProgress,
         true,
+        splitSubmitProxy,
       );
       handedOffToBackground = true;
       this.activeRuns.set(job.id, {
@@ -826,11 +901,20 @@ export class MuseService {
     beforeAssistantCount: number,
     onProgress?: ProgressReporter,
     releaseReservation = false,
+    reopenThreadOnPollBrowser = false,
   ): Promise<void> {
     try {
       await this.browsers.runExclusive(accountId, async () => {
         const job = await this.store.getJob(jobId);
         const page = await this.browsers.pageFor(accountId);
+        if (reopenThreadOnPollBrowser) {
+          await requireMuseSession(page, this.museUrl);
+          if (job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl)) {
+            await openChat(page, this.museUrl, job.threadUrl);
+          } else {
+            await openChat(page, this.museUrl, 0);
+          }
+        }
         const pollTimeoutMs = job.kind === "video" ? 360_000 : 240_000;
         const outcome = await pollAssistantReply(page, beforeAssistantCount, pollTimeoutMs, onProgress, {
           ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
@@ -905,6 +989,19 @@ export class MuseService {
 
     job.reply = outcome.reply;
     job.mediaUrls = outcome.mediaUrls;
+
+    if ((job.kind === "image" || job.kind === "video") && outcome.mediaUrls.length === 0) {
+      const replySummary = outcome.reply.trim();
+      const classified = replySummary ? buildFailureFromErrorText(replySummary) : undefined;
+      job.status = "failed";
+      job.progress = 0;
+      job.errorCode = classified?.code ?? "generation_failed";
+      job.error =
+        replySummary.slice(0, 400) ||
+        `Muse AI finished replying without producing any ${job.kind} output.`;
+      await this.store.saveJob(job);
+      return;
+    }
 
     if (job.download && outcome.mediaUrls.length > 0) {
       job.status = "downloading";

@@ -28,7 +28,11 @@ async function main(): Promise<void> {
     headlessPolicy: config.headlessPolicy,
     ...(config.browserExecutable ? { browserExecutable: config.browserExecutable } : {}),
     ...(config.proxy ? { defaultProxy: config.proxy } : {}),
+    ...(config.videoProxy ? { defaultVideoProxy: config.videoProxy } : {}),
     ...(config.proxyBypass ? { defaultProxyBypass: config.proxyBypass } : {}),
+    locale: config.locale,
+    acceptLanguage: config.acceptLanguage,
+    timezone: config.timezone,
     logger,
   });
 
@@ -195,6 +199,7 @@ async function main(): Promise<void> {
       const ratio = optionValue(rest, "--ratio");
       const accountId = optionValue(rest, "--account");
       const countRaw = optionValue(rest, "--count");
+      const proxyArg = optionValue(rest, "--proxy");
       const fileArg = optionValue(rest, "--file");
       const referenceFiles = fileArg ? assertExistingFiles([fileArg]) : [];
       const waitRaw = optionValue(rest, "--wait");
@@ -206,6 +211,7 @@ async function main(): Promise<void> {
         newThread: true,
         ...(ratio ? { aspectRatio: ratio } : {}),
         ...(sub === "image" && countRaw ? { count: Number.parseInt(countRaw, 10) } : {}),
+        ...(proxyArg !== undefined ? { proxy: proxyArg } : {}),
         referenceFiles,
         outputDirectory: outDir ? requireAbsoluteDirectory(outDir, "--out") : store.outputsDir,
         download: true,
@@ -222,11 +228,18 @@ async function main(): Promise<void> {
 
     if (command === "account" && sub === "proxy") {
       const proxyArg = args[2] && !args[2].startsWith("--") ? args[2] : optionValue(args, "--proxy");
+      const videoProxyArg = optionValue(args, "--video-proxy");
       const accountId = optionValue(args, "--account");
       const clear = args.includes("--clear");
+      const clearVideo = args.includes("--clear-video");
       const res = await muse.setAccountProxy({
         ...(accountId ? { accountId } : {}),
         ...(clear ? { proxy: "none" } : proxyArg !== undefined ? { proxy: proxyArg } : {}),
+        ...(clearVideo
+          ? { videoProxy: "none" }
+          : videoProxyArg !== undefined
+            ? { videoProxy: videoProxyArg }
+            : {}),
       });
       console.log(JSON.stringify(res, null, 2));
       return;

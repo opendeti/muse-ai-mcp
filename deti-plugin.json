@@ -1,55 +1,78 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
   },
   "description": {
-    "vi": "Chat, chạy tác vụ Hatch VM, tạo ảnh và tạo video bằng Meta Muse (muse.ai), kết nối phiên qua extension Deti Bridge.",
-    "en": "Chat, run Hatch VM tasks, and generate images/videos with Meta Muse (muse.ai) via the Deti Bridge browser extension."
+    "vi": "Chat, chạy tác vụ Hatch VM, tạo ảnh và tạo video bằng tài khoản Meta Muse (muse.ai).",
+    "en": "Chat, run Hatch VM tasks, and make images and videos with your Meta Muse (muse.ai) account."
   },
   "icon": "icons/muse-ai.svg",
+  "iconColor": "#1F1F1F",
   "category": "media",
   "licence": "MIT",
-  "transport": {
-    "type": "stdio",
-    "command": "node",
-    "args": ["h:/Deti-Ecosystem/deti-plugins-mcp/muse-ai-mcp/dist/index.js"]
-  },
+  "needs": ["deti-bridge"],
   "auth": {
-    "type": "none"
+    "type": "session"
   },
   "connections": {
     "shared": true,
     "personal": true
   },
+  "transport": {
+    "type": "stdio",
+    "command": "node",
+    "args": ["dist/index.js"],
+    "source": {
+      "setup": [
+        ["npm", "ci"],
+        ["npm", "run", "build"]
+      ]
+    }
+  },
   "purpose": {
     "image": ["muse_generate_image"],
     "video": ["muse_generate_video"]
   },
-  "tools": {
-    "default": "ask",
-    "allow": [
-      "muse_chat",
-      "muse_generate_*",
-      "muse_job_status",
-      "muse_read_chat",
-      "muse_list_chats",
-      "muse_list_accounts",
-      "muse_account_status",
-      "muse_doctor"
-    ],
-    "askAdmin": [
-      "muse_account_login",
-      "muse_account_logout",
-      "muse_account_proxy",
-      "muse_set_default_account",
-      "muse_reset_muse"
-    ],
-    "off": []
+  "models": [
+    {
+      "id": "muse-video",
+      "label": "Muse Video",
+      "kinds": ["video"],
+      "seconds": { "min": 10, "max": 10 },
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+      "keyframe": true,
+      "speed": "medium",
+      "default": true
+    },
+    {
+      "id": "muse-image",
+      "label": "Muse Image",
+      "kinds": ["image", "image-edit"],
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+      "references": 8,
+      "speed": "fast",
+      "default": true
+    }
+  ],
+  "media": {
+    "status": "muse_job_status",
+    "download": "muse_download_job",
+    "accounts": "muse_list_accounts",
+    "args": {
+      "keyframe": "inputImage",
+      "references": "referenceFiles",
+      "jobId": "jobId"
+    },
+    "parallel": {
+      "image": 4,
+      "video": 2
+    }
   },
+  "skill": "SKILL.md",
   "guide": "guides/muse-ai",
   "minDeti": "1.30.0"
 }

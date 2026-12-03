@@ -24,7 +24,11 @@ export interface RuntimeConfig {
   readonly bridgePorts: readonly number[];
   readonly extensionDirectory: string;
   readonly proxy?: string;
+  readonly videoProxy?: string;
   readonly proxyBypass?: string;
+  readonly locale: string;
+  readonly acceptLanguage: string;
+  readonly timezone: string;
 }
 
 export function resolveDataDirSource(env: NodeJS.ProcessEnv = process.env): DataDirSource {
@@ -107,7 +111,11 @@ export function resolveMuseUrl(raw: string | undefined): string {
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
   const browserExecutable = env.MUSE_MCP_BROWSER_EXECUTABLE?.trim();
   const proxy = env.MUSE_MCP_PROXY?.trim();
+  const videoProxy = env.MUSE_MCP_VIDEO_PROXY?.trim();
   const proxyBypass = env.MUSE_MCP_PROXY_BYPASS?.trim();
+  const locale = env.MUSE_MCP_LOCALE?.trim() || "en-US";
+  const acceptLanguage = env.MUSE_MCP_ACCEPT_LANGUAGE?.trim() || `${locale},en;q=0.9`;
+  const timezone = env.MUSE_MCP_TIMEZONE?.trim() || "America/New_York";
   const initialWaitRaw = Number.parseInt(env.MUSE_MCP_INITIAL_WAIT_SECONDS ?? "", 10);
   const initialWaitSeconds =
     Number.isInteger(initialWaitRaw) && initialWaitRaw >= 1 && initialWaitRaw <= MAX_MCP_TOOL_CALL_SECONDS
@@ -125,6 +133,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     bridgePorts: parseBridgePorts(env.MUSE_MCP_BRIDGE_PORTS),
     extensionDirectory: resolveExtensionDirectory(env),
     ...(proxy ? { proxy } : {}),
+    ...(videoProxy ? { videoProxy } : {}),
     ...(proxyBypass ? { proxyBypass } : {}),
+    locale,
+    acceptLanguage,
+    timezone,
   };
 }

@@ -113,6 +113,19 @@ export class MuseStore {
             changed = true;
           }
         }
+        if (options.videoProxy !== undefined) {
+          const normalizedVideoProxy = isExplicitNoProxy(options.videoProxy)
+            ? undefined
+            : parseProxyConfig(options.videoProxy)?.normalizedUrl;
+          if (existing.videoProxy !== normalizedVideoProxy) {
+            if (normalizedVideoProxy) {
+              existing.videoProxy = normalizedVideoProxy;
+            } else {
+              delete existing.videoProxy;
+            }
+            changed = true;
+          }
+        }
         if (changed) {
           await atomicWriteJson(this.accountsFile, file);
         }
@@ -124,6 +137,10 @@ export class MuseStore {
         options.proxy !== undefined && !isExplicitNoProxy(options.proxy)
           ? parseProxyConfig(options.proxy)?.normalizedUrl
           : undefined;
+      const normalizedVideoProxy =
+        options.videoProxy !== undefined && !isExplicitNoProxy(options.videoProxy)
+          ? parseProxyConfig(options.videoProxy)?.normalizedUrl
+          : undefined;
       const created: AccountRecord = {
         id,
         label: label?.trim() || id,
@@ -133,6 +150,7 @@ export class MuseStore {
         ...(cdpUrl ? { cdpUrl } : {}),
         ...(options.browserExecutablePath ? { browserExecutablePath: options.browserExecutablePath } : {}),
         ...(normalizedProxy ? { proxy: normalizedProxy } : {}),
+        ...(normalizedVideoProxy ? { videoProxy: normalizedVideoProxy } : {}),
       };
       file.accounts.push(created);
       if (!file.defaultAccountId) {
@@ -303,13 +321,23 @@ export class MuseStore {
     });
   }
 
-  async setAccountProxy(accountId: string, proxy?: string): Promise<AccountRecord> {
+  async setAccountProxy(
+    accountId: string,
+    proxy?: string,
+    options: { videoProxy?: string } = {},
+  ): Promise<AccountRecord> {
     return this.withAccountsLock(async () => {
       const id = validateAccountId(accountId);
       const file = await this.readNormalizedAccounts();
       let account = file.accounts.find((item) => item.id === id);
+      const hasProxyUpdate = proxy !== undefined;
+      const hasVideoProxyUpdate = options.videoProxy !== undefined;
       const normalizedProxy =
-        proxy !== undefined && !isExplicitNoProxy(proxy) ? parseProxyConfig(proxy)?.normalizedUrl : undefined;
+        hasProxyUpdate && !isExplicitNoProxy(proxy) ? parseProxyConfig(proxy)?.normalizedUrl : undefined;
+      const normalizedVideoProxy =
+        hasVideoProxyUpdate && !isExplicitNoProxy(options.videoProxy)
+          ? parseProxyConfig(options.videoProxy)?.normalizedUrl
+          : undefined;
 
       if (!account) {
         account = {
@@ -319,15 +347,27 @@ export class MuseStore {
           browserMode: "extension",
           connectionStatus: "unverified",
           ...(normalizedProxy ? { proxy: normalizedProxy } : {}),
+          ...(normalizedVideoProxy ? { videoProxy: normalizedVideoProxy } : {}),
         };
         file.accounts.push(account);
         if (!file.defaultAccountId) {
           file.defaultAccountId = account.id;
         }
-      } else if (normalizedProxy) {
-        account.proxy = normalizedProxy;
       } else {
-        delete account.proxy;
+        if (hasProxyUpdate) {
+          if (normalizedProxy) {
+            account.proxy = normalizedProxy;
+          } else {
+            delete account.proxy;
+          }
+        }
+        if (hasVideoProxyUpdate) {
+          if (normalizedVideoProxy) {
+            account.videoProxy = normalizedVideoProxy;
+          } else {
+            delete account.videoProxy;
+          }
+        }
       }
 
       await atomicWriteJson(this.accountsFile, file);

@@ -18,7 +18,11 @@ const browsers = new BrowserManager(store, {
   headlessPolicy: config.headlessPolicy,
   ...(config.browserExecutable ? { browserExecutable: config.browserExecutable } : {}),
   ...(config.proxy ? { defaultProxy: config.proxy } : {}),
+  ...(config.videoProxy ? { defaultVideoProxy: config.videoProxy } : {}),
   ...(config.proxyBypass ? { defaultProxyBypass: config.proxyBypass } : {}),
+  locale: config.locale,
+  acceptLanguage: config.acceptLanguage,
+  timezone: config.timezone,
   logger,
 });
 

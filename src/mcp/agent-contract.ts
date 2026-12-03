@@ -6,5 +6,5 @@ Deti Muse AI MCP Server (https://muse.ai):
 4. All MCP calls return within <= 25s. If muse_chat, muse_generate_image, or muse_generate_video returns status "queued" or "running", poll muse_job_status with the same jobId until "done" or "failed". Never resubmit an already running prompt.
 5. Muse media links expire after a few days; generated images and videos are automatically downloaded to outputDir / plugin outputs.
 6. If a job returns errorCode "needs_approval", tell the user to click the in-app approval button in Muse's web UI.
-7. Proxy support: configure per-account proxy via muse_account_proxy (or MUSE_MCP_PROXY env), or pass an override proxy to muse_reset_muse when running Settings -> Data Controls -> Đặt lại Muse (Reset Muse).
+7. Proxy support: configure per-account 'videoProxy' via muse_account_proxy (or MUSE_MCP_VIDEO_PROXY env) so ONLY video prompt submission (muse_generate_video) and muse_reset_muse route through the US proxy, while chat, image generation, video polling, and media downloads stay direct. Use 'proxy' only if you want all traffic proxied.
 `.trim();
