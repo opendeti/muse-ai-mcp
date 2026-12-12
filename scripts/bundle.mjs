@@ -10,6 +10,7 @@ fs.mkdirSync(outDir, { recursive: true });
 const cjsRequireBanner = [
   'import { createRequire as __detiCreateRequire } from "node:module";',
   'const require = __detiCreateRequire(import.meta.url);',
+  'const __detiRequire = require;',
 ].join("\n");
 
 // Resolve playwright-core via createRequire so Deti's NODE_PATH (bundled playwright-core)
@@ -23,7 +24,7 @@ const playwrightNodePathPlugin = {
     }));
     build.onLoad({ filter: /.*/, namespace: "deti-pw-cjs" }, () => ({
       contents: [
-        'const __pw = require("playwright-core");',
+        'const __pw = __detiRequire("playwright-core");',
         'export const chromium = __pw.chromium;',
         'export const firefox = __pw.firefox;',
         'export const webkit = __pw.webkit;',

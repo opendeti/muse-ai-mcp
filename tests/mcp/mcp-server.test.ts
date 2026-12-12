@@ -12,6 +12,7 @@ import { noopLogger } from "../../src/infra/logger.js";
 import { MuseStore } from "../../src/infra/store.js";
 import { createMuseMcpServer } from "../../src/mcp/server.js";
 import { MuseService } from "../../src/muse/muse-service.js";
+import { PACKAGE_VERSION } from "../../src/version.js";
 
 test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti Bridge login sessions", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "muse-mcp-test-"));
@@ -74,7 +75,7 @@ test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti
       extensionDirectory: string;
     };
     assert.equal(doctorStructured.server, "deti/muse-ai-mcp");
-    assert.equal(doctorStructured.version, "1.0.0");
+    assert.equal(doctorStructured.version, PACKAGE_VERSION);
     assert.equal(doctorStructured.dataDir, path.resolve(dir));
     assert.equal(doctorStructured.extensionPresent, true);
 
