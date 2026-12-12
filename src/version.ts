@@ -1,2 +1,2 @@
-export const SERVER_NAME = "deti/muse-ai-mcp";
-export const PACKAGE_VERSION = "0.3.0";
+﻿export const SERVER_NAME = "deti/muse-ai-mcp";
+export const PACKAGE_VERSION = "1.0.0";

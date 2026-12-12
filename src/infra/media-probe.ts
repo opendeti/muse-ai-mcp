@@ -95,7 +95,7 @@ export async function computeFileSha256(filePath: string): Promise<string> {
 
 export async function detectFfprobeAvailable(): Promise<boolean> {
   try {
-    await execFileAsync("ffprobe", ["-version"], { timeout: 5_000, maxBuffer: 256_000 });
+    await execFileAsync("ffprobe", ["-version"], { timeout: 5_000, maxBuffer: 256_000, windowsHide: true });
     return true;
   } catch {
     return false;
@@ -116,7 +116,7 @@ export async function probeMedia(filePath: string): Promise<MediaProbe> {
     const { stdout } = await execFileAsync(
       "ffprobe",
       ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", filePath],
-      { timeout: 20_000, maxBuffer: 2_000_000 },
+      { timeout: 20_000, maxBuffer: 2_000_000, windowsHide: true },
     );
     const parsed = JSON.parse(stdout) as {
       format?: { format_name?: string; duration?: string };

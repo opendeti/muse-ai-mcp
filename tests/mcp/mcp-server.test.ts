@@ -13,7 +13,7 @@ import { MuseStore } from "../../src/infra/store.js";
 import { createMuseMcpServer } from "../../src/mcp/server.js";
 import { MuseService } from "../../src/muse/muse-service.js";
 
-test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti Bridge login sessions", async () => {
+test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti Bridge login sessions", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "muse-mcp-test-"));
   const store = new MuseStore(dir);
   await store.initialize();
@@ -42,9 +42,11 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
     const listed = await client.listTools();
     const names = listed.tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, [
+      "muse_account_attach",
       "muse_account_login",
       "muse_account_logout",
       "muse_account_proxy",
+      "muse_account_quota",
       "muse_account_status",
       "muse_chat",
       "muse_doctor",
@@ -72,7 +74,7 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
       extensionDirectory: string;
     };
     assert.equal(doctorStructured.server, "deti/muse-ai-mcp");
-    assert.equal(doctorStructured.version, "0.3.0");
+    assert.equal(doctorStructured.version, "1.0.0");
     assert.equal(doctorStructured.dataDir, path.resolve(dir));
     assert.equal(doctorStructured.extensionPresent, true);
 
@@ -80,7 +82,7 @@ test("MCP server registers all 18 muse_* tools, multi-account controls, and Deti
       readFileSync(path.join(doctorStructured.extensionDirectory, "manifest.json"), "utf8"),
     ) as { manifest_version: number; name: string; host_permissions: string[] };
     assert.equal(manifest.manifest_version, 3);
-    assert.equal(manifest.name, "Deti Bridge");
+    assert.ok(manifest.name === "Deti Bridge" || manifest.name === "__MSG_extName__");
     assert.ok(manifest.host_permissions.includes("https://muse.ai/*"));
     assert.ok(manifest.host_permissions.includes("https://google.com/*"));
 

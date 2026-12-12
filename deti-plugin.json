@@ -1,7 +1,7 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
@@ -25,12 +25,12 @@
   "transport": {
     "type": "stdio",
     "command": "node",
-    "args": ["dist/index.js"],
+    "args": ["{source}/dist/index.mjs"],
     "source": {
-      "setup": [
-        ["npm", "ci"],
-        ["npm", "run", "build"]
-      ]
+      "type": "folder",
+      "config": "folder",
+      "ready": "dist/index.mjs",
+      "setup": []
     }
   },
   "purpose": {
@@ -45,6 +45,7 @@
       "seconds": { "min": 10, "max": 10 },
       "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
       "keyframe": true,
+      "references": 7,
       "speed": "medium",
       "default": true
     },

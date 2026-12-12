@@ -1,25 +1,15 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { DEFAULT_ACCOUNT_ID, MAX_MCP_TOOL_CALL_SECONDS } from "../config/constants.js";
 import { resolveExtensionDirectory, type DataDirSource } from "../config/env.js";
 import { MuseError } from "../domain/errors.js";
 import { validateAccountId } from "../domain/paths.js";
-import { isExplicitNoProxy, maskProxyForDisplay, parseProxyConfig } from "../domain/proxy.js";
+import { isExplicitNoProxy, maskProxyForDisplay, parseProxyConfig, type ParsedProxyConfig } from "../domain/proxy.js";
+import { isVideoRegionRefusal, isVideoUnavailable } from "../domain/video-access.js";
 import type {
-  AccountListResult,
-  AccountLoginResult,
-  AccountProxyResult,
-  AccountRecord,
-  AccountsFile,
-  AccountStatusReport,
-  AccountSummaryItem,
-  DoctorReport,
-  MuseChatSummary,
-  MuseJob,
-  MuseJobRequest,
-  MuseMessageItem,
-  ResetMuseResult,
-  SetDefaultAccountResult,
+  AccountListResult, AccountLoginResult, AccountProxyResult, AccountRecord, AccountsFile,
+  AccountStatusReport, AccountSummaryItem, DoctorReport, MediaProbe, MuseChatSummary,
+  MuseJob, MuseJobRequest, MuseMessageItem, ResetMuseResult, SetDefaultAccountResult,
   TransferredBrowserSession,
 } from "../domain/types.js";
 import { findBrowserExecutable } from "../infra/browser-detector.js";
@@ -31,6 +21,9 @@ import { detectFfprobeAvailable } from "../infra/media-probe.js";
 import type { MuseStore } from "../infra/store.js";
 import { PACKAGE_VERSION, SERVER_NAME } from "../version.js";
 import { probeMuseAuth, requireMuseSession } from "./access-detector.js";
+import { runMuseAccountQuotaCheck, runMuseAttachBrowser, verifyAndSyncMuseSession } from "./quota-checker.js";
+import { runSubmitWithComposerRecovery } from "./composer-wait.js";
+import { evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
 import {
   buildFailureFromErrorText,
   downloadMediaUrls,
@@ -46,6 +39,20 @@ import {
 
 export type ProgressReporter = (progress: number, message: string) => Promise<void>;
 
+/** The page steps the service drives Muse with (./chat-driver.ts); tests hand in fakes. */
+export interface MuseDriver {
+  requireMuseSession: typeof requireMuseSession;
+  submitPrompt: typeof submitPrompt;
+  pollAssistantReply: typeof pollAssistantReply;
+  openChat: typeof openChat;
+  readMessages: typeof readMessages;
+  listChats: typeof listChats;
+  downloadMediaUrls: typeof downloadMediaUrls;
+  resetMuseOnPage: typeof resetMuseOnPage;
+}
+const LIVE_DRIVER: MuseDriver = { requireMuseSession, submitPrompt, pollAssistantReply, openChat, readMessages, listChats, downloadMediaUrls, resetMuseOnPage };
+type MusePage = Parameters<typeof openChat>[0];
+
 export interface MuseServiceOptions {
   store: MuseStore;
   browsers: BrowserManager;
@@ -56,6 +63,10 @@ export interface MuseServiceOptions {
   initialWaitSeconds: number;
   browserExecutable?: string;
   logger?: Logger;
+  /** tests: fake page steps (the live chat driver otherwise) */
+  driver?: Partial<MuseDriver>;
+  /** tests: how a clip Muse answered in words is waited for (CLIP_WAIT otherwise) */
+  clipWait?: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
 }
 
 interface ActiveRunState {
@@ -78,6 +89,10 @@ export class MuseService {
   private readonly pendingLogins = new Map<string, Promise<void>>();
   private readonly activeOperations = new Map<string, number>();
   private readonly dispatchMutex = new KeyedMutex();
+  private readonly driver: MuseDriver;
+  private readonly clipWait: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
+  /** clips in progress, by job id: the release of the proxy each holds its account's browser on */
+  private readonly clipHolds = new Map<string, () => void>();
 
   constructor(options: MuseServiceOptions) {
     this.store = options.store;
@@ -89,9 +104,13 @@ export class MuseService {
     this.initialWaitSeconds = options.initialWaitSeconds;
     this.browserExecutable = options.browserExecutable;
     this.logger = (options.logger ?? noopLogger).child("service");
+    this.driver = { ...LIVE_DRIVER, ...options.driver };
+    this.clipWait = options.clipWait ?? CLIP_WAIT;
   }
 
   dispose(): void {
+    for (const release of this.clipHolds.values()) release();
+    this.clipHolds.clear();
     this.activeRuns.clear();
     this.activeOperations.clear();
     this.cookieBridge?.cancelWaiters();
@@ -105,13 +124,14 @@ export class MuseService {
   }
 
   private async reserveAccount(
-    options: { accountId?: string; preferLeastLoaded?: boolean } = {},
+    options: { accountId?: string; preferLeastLoaded?: boolean; forVideo?: boolean } = {},
   ): Promise<AccountRecord> {
     return this.dispatchMutex.run("reserve", async () => {
       const account = await this.store.selectConnectedAccount({
         ...(options.accountId !== undefined ? { accountId: options.accountId } : {}),
         busyCounts: this.activeOperations,
         preferLeastLoaded: Boolean(options.preferLeastLoaded),
+        ...(options.forVideo ? { forVideo: true } : {}),
       });
       this.activeOperations.set(account.id, (this.activeOperations.get(account.id) ?? 0) + 1);
       return account;
@@ -155,6 +175,8 @@ export class MuseService {
         browserMode: item.browserMode,
         ...(maskedProxy ? { proxy: maskedProxy } : {}),
         ...(maskedVideoProxy ? { videoProxy: maskedVideoProxy } : {}),
+        // only a refusal is said: Deti reads videoAvailable true as "clips work even without a proxy"
+        ...(isVideoUnavailable(item) ? { videoAvailable: false, videoUnavailableAt: item.videoUnavailableAt! } : {}),
       };
     });
   }
@@ -511,7 +533,7 @@ export class MuseService {
           : "default connection: direct (no proxy)",
       );
       if (effectiveVideo && effectiveVideo.maskedUrl !== effective?.maskedUrl) {
-        summaryParts.push(`video-submit/reset proxy: ${effectiveVideo.maskedUrl}`);
+        summaryParts.push(`video/reset proxy: ${effectiveVideo.maskedUrl}`);
       }
       return {
         accountId: targetId,
@@ -554,8 +576,8 @@ export class MuseService {
     if (options.videoProxy !== undefined) {
       details.push(
         parsedVideoProxy
-          ? `saved video-submit/reset proxy ${parsedVideoProxy.maskedUrl} (polling & downloads stay direct)`
-          : `cleared video-submit/reset proxy${envVideoProxyConfig ? ` (falls back to MUSE_MCP_VIDEO_PROXY: ${envVideoProxyConfig.maskedUrl})` : ""}`,
+          ? `saved video/reset proxy ${parsedVideoProxy.maskedUrl} (a clip's prompt is sent through it; its reply and file come on the own route)`
+          : `cleared video/reset proxy${envVideoProxyConfig ? ` (falls back to MUSE_MCP_VIDEO_PROXY: ${envVideoProxyConfig.maskedUrl})` : ""}`,
       );
     }
     return {
@@ -596,12 +618,16 @@ export class MuseService {
                   ? { proxy: options.proxy }
                   : {},
             );
-            await requireMuseSession(page, this.museUrl);
-            const outcome = await resetMuseOnPage(page, this.museUrl, {
+            await verifyAndSyncMuseSession(this.store, account, page, this.museUrl, this.driver.requireMuseSession);
+            const outcome = await this.driver.resetMuseOnPage(page, this.museUrl, {
               ...(options.agentName !== undefined ? { agentName: options.agentName } : {}),
               dryRun,
             });
             const proxyLabel = effectiveProxy ? ` via proxy ${effectiveProxy.maskedUrl}` : "";
+            // the agent started again in the proxy's region: Muse's last refusal of clips is stale
+            if (outcome.reset && !outcome.dryRun && effectiveProxy) {
+              await this.store.setVideoUnavailable(account.id, null).catch(() => undefined);
+            }
             return {
               accountId: account.id,
               reset: outcome.reset,
@@ -615,13 +641,22 @@ export class MuseService {
                 : `Muse AI agent '${outcome.agentName}' was reset${proxyLabel}.`,
             };
           } finally {
-            if (!dryRun || effectiveProxy !== undefined || options.proxy !== undefined) {
+            // a clip in progress on the account keeps its proxied browser (BrowserManager.holdProxy)
+            if ((!dryRun || effectiveProxy !== undefined || options.proxy !== undefined) && !this.browsers.heldProxyOf(account.id)) {
               await this.browsers.closeProfileSessions(account.id);
             }
           }
         });
       },
     );
+  }
+
+  checkAccountQuota(accountId?: string) {
+    return runMuseAccountQuotaCheck(this.store, this.browsers, this.museUrl, accountId);
+  }
+
+  attachBrowser(o: { accountId?: string; label?: string; cdpUrl: string; gpmProfile?: string; syncOnly?: boolean }) {
+    return runMuseAttachBrowser(this.store, this.browsers, this.museUrl, o);
   }
 
   async logoutAccount(
@@ -650,8 +685,8 @@ export class MuseService {
       async (account) =>
         this.browsers.runExclusive(account.id, async () => {
           const page = await this.browsers.pageFor(account.id);
-          await requireMuseSession(page, this.museUrl);
-          return listChats(page, this.museUrl, options.query);
+          await this.driver.requireMuseSession(page, this.museUrl);
+          return this.driver.listChats(page, this.museUrl, options.query);
         }),
     );
   }
@@ -666,11 +701,11 @@ export class MuseService {
       async (account) =>
         this.browsers.runExclusive(account.id, async () => {
           const page = await this.browsers.pageFor(account.id);
-          await requireMuseSession(page, this.museUrl);
+          await this.driver.requireMuseSession(page, this.museUrl);
           if (options.chatTarget) {
-            await openChat(page, this.museUrl, options.chatTarget);
+            await this.driver.openChat(page, this.museUrl, options.chatTarget);
           }
-          return readMessages(page, options.max ?? 50);
+          return this.driver.readMessages(page, options.max ?? 50);
         }),
     );
   }
@@ -681,7 +716,7 @@ export class MuseService {
       async (account) =>
         this.browsers.runExclusive(account.id, async () => {
           const page = await this.browsers.pageFor(account.id);
-          await requireMuseSession(page, this.museUrl);
+          await this.driver.requireMuseSession(page, this.museUrl);
           const threadUrl = await startNewChat(page, this.museUrl);
           return { threadUrl };
         }),
@@ -692,6 +727,11 @@ export class MuseService {
     request: MuseJobRequest,
     options: { maxCallMs?: number; onProgress?: ProgressReporter } = {},
   ): Promise<MuseJob> {
+    // the same request asked again (its caller was cut off): the job it already started, found again in its chat if its worker is gone
+    if (request.clientRequestId) {
+      const known = await this.store.jobForRequest(request.clientRequestId).catch(() => null);
+      if (known) return this.reopenIfNoClip(known);
+    }
     const preferLeastLoaded =
       request.kind === "image" ||
       request.kind === "video" ||
@@ -699,11 +739,16 @@ export class MuseService {
     const account = await this.reserveAccount({
       ...(request.accountId ? { accountId: request.accountId } : {}),
       preferLeastLoaded,
+      ...(request.kind === "video" ? { forVideo: true } : {}),
     });
     let handedOffToBackground = false;
+    let jobId: string | undefined;
 
     try {
+      // a clip uses the account's video proxy when configured, or runs directly on the account's own route
+      const clipProxy = request.kind === "video" ? this.clipProxyOf(account, request.proxy) : undefined;
       const job = await this.store.createJob({ ...request, accountId: account.id });
+      jobId = job.id;
       const waitMs = Math.min(options.maxCallMs ?? this.initialWaitSeconds * 1_000, MAX_MCP_TOOL_CALL_SECONDS * 1_000);
 
       job.status = "submitting";
@@ -711,39 +756,53 @@ export class MuseService {
       await this.store.saveJob(job);
 
       const effectivePrompt = formatMusePrompt(request);
-      const submitProxy =
-        request.kind === "video"
-          ? this.browsers.resolveVideoProxyForAccount(account, request.proxy)
-          : this.browsers.resolveProxyForAccount(account, request.proxy);
-      const pollProxy = this.browsers.resolveProxyForAccount(account);
-      const splitSubmitProxy = Boolean(submitProxy && submitProxy.cacheKey !== pollProxy?.cacheKey);
+      // a picture: its own route (an explicit proxy only for the prompt, then the account's own route for the reply)
+      const submitProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account, request.proxy);
+      const pollProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account);
+      const splitSubmitProxy = !clipProxy && Boolean(submitProxy && submitProxy.cacheKey !== pollProxy?.cacheKey);
+      // the clip keeps the account's browser on its proxy until it ends: no other step of the account swaps it out meanwhile
+      if (clipProxy) this.holdClip(job, clipProxy);
 
       const submitOutcome = await this.browsers.runExclusive(account.id, async () => {
+        const generation = request.kind === "image" || request.kind === "video";
+        const useNewThread = generation ? true : request.newThread;
+        const canCloseSession = clipProxy ? ![...this.activeRuns.values()].some((r) => r.accountId === account.id) : !this.browsers.heldProxyOf?.(account.id);
+        const freshUrl = useNewThread ? `${this.museUrl.replace(/\/+$/, "")}/thread/new` : this.museUrl;
+        const proxyOpt = submitProxy ? { proxy: submitProxy.normalizedUrl } : request.proxy !== undefined ? { proxy: request.proxy } : {};
+        const openPage = async () => {
+          if (clipProxy) {
+            const p = await this.clipSessionPage(account.id, clipProxy);
+            job.sentViaProxy = clipProxy.cacheKey;
+            return p;
+          }
+          const p = await this.browsers.pageFor(account.id, proxyOpt);
+          await verifyAndSyncMuseSession(this.store, account, p, this.museUrl, this.driver.requireMuseSession);
+          return p;
+        };
         try {
-          const page = await this.browsers.pageFor(
-            account.id,
-            submitProxy
-              ? { proxy: submitProxy.normalizedUrl }
-              : request.proxy !== undefined
-                ? { proxy: request.proxy }
-                : {},
-          );
-          await requireMuseSession(page, this.museUrl);
-          return await submitPrompt(page, this.museUrl, effectivePrompt, {
-            ...(request.newThread !== undefined ? { newThread: request.newThread } : {}),
-            ...(request.chatTarget ? { chatTarget: request.chatTarget } : {}),
-            ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}),
-            ...(splitSubmitProxy ? { waitForThreadIdMs: 18_000 } : {}),
+          return await runSubmitWithComposerRecovery({
+            canCloseSession,
+            freshUrl,
+            openPage,
+            closeSession: () => this.browsers.closeProfileSessions(account.id),
+            onRetry: (error) => this.logger.warn("Refreshing hung Muse session for single retry", { jobId: job.id, accountId: account.id, error: error instanceof Error ? error.message : String(error) }),
+            submit: (page) => this.driver.submitPrompt(page, this.museUrl, effectivePrompt, { ...(useNewThread !== undefined ? { newThread: useNewThread } : {}), ...(!generation && request.chatTarget ? { chatTarget: request.chatTarget } : {}), ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}), ...(generation ? { waitForThreadIdMs: 20_000 } : splitSubmitProxy ? { waitForThreadIdMs: 18_000 } : {}) }),
           });
         } finally {
-          if (splitSubmitProxy) {
-            // Immediately release the proxied browser once the video prompt is accepted
-            // so polling and downloading the video happen directly without proxy bandwidth.
-            await this.browsers.closeProfileSessions(account.id);
-          }
+          if (splitSubmitProxy) await this.browsers.closeProfileSessions(account.id);
         }
+      }).catch(async (error: unknown) => {
+        // the prompt was not sent: the job ends here with why (the caller sends it again), never left "submitting" to be followed
+        job.status = "failed";
+        job.progress = 0;
+        job.errorCode = error instanceof MuseError ? error.code : "browser_error";
+        job.error = error instanceof Error ? error.message : String(error);
+        await this.store.saveJob(job).catch(() => undefined);
+        throw error;
       });
 
+      // the clip stays on its proxy until Muse has made it (Muse checks the region while it makes the clip, not when the prompt
+      // arrives: 4 Dec, every clip read on the own route after a proxied send was refused); only its file comes on the own route
       job.status = "running";
       job.progress = 30;
       job.threadUrl = submitOutcome.threadUrl;
@@ -756,6 +815,7 @@ export class MuseService {
         options.onProgress,
         true,
         splitSubmitProxy,
+        clipProxy,
       );
       handedOffToBackground = true;
       this.activeRuns.set(job.id, {
@@ -769,8 +829,77 @@ export class MuseService {
     } finally {
       if (!handedOffToBackground) {
         this.releaseAccount(account.id);
+        if (jobId) this.releaseClip(jobId);
       }
     }
+  }
+
+  /** A clip job "completed" with a picture is running again: its own chat is read again until the clip is there. */
+  private async reopenIfNoClip(job: MuseJob): Promise<MuseJob> {
+    if (!completedWithoutClip(job)) return job;
+    job.status = "running";
+    job.progress = 60;
+    job.mediaUrls = [];
+    job.downloadedFiles = [];
+    delete job.mediaProbe;
+    await this.store.saveJob(job);
+    this.logger.info("A clip job had a picture as its result: it is followed again in its own chat", { jobId: job.id, accountId: job.accountId });
+    return job;
+  }
+
+  /** The proxy a clip of the account goes out through (its videoProxy, else its proxy, else the defaults); undefined = direct route. */
+  private clipProxyOf(account: AccountRecord, override?: string): ParsedProxyConfig | undefined {
+    return this.browsers.resolveVideoProxyForAccount(account, override);
+  }
+
+  /**
+   * The account's page on the clip's proxy, checked right before a video step: a browser on any other route is closed and opened again
+   * on the proxy first; a page that still is not on it is refused (a clip is never sent, followed or downloaded without the proxy).
+   * `relaunched`: the browser was not on the proxy before (its open chat is gone).
+   */
+  private async clipPage(accountId: string, proxy: ParsedProxyConfig): Promise<{ page: MusePage; relaunched: boolean }> {
+    const before = this.browsers.proxyKeyOf(accountId);
+    let page = await this.browsers.pageFor(accountId, { proxy: proxy.normalizedUrl });
+    if (this.browsers.proxyKeyOf(accountId) !== proxy.cacheKey) {
+      await this.browsers.closeProfileSessions(accountId);
+      page = await this.browsers.pageFor(accountId, { proxy: proxy.normalizedUrl });
+    }
+    if (this.browsers.proxyKeyOf(accountId) !== proxy.cacheKey) {
+      throw new MuseError(
+        "browser_error",
+        `The browser of Muse AI account '${accountId}' is not on its video proxy (${proxy.maskedUrl}); the clip step was not sent.`,
+      );
+    }
+    return { page, relaunched: before !== proxy.cacheKey };
+  }
+
+  /** The clip's page with the Muse session checked, and its proxy checked again right before the prompt goes out. */
+  private async clipSessionPage(accountId: string, proxy: ParsedProxyConfig): Promise<MusePage> {
+    let { page } = await this.clipPage(accountId, proxy);
+    await this.driver.requireMuseSession(page, this.museUrl);
+    if (this.browsers.proxyKeyOf(accountId) !== proxy.cacheKey) {
+      ({ page } = await this.clipPage(accountId, proxy));
+      await this.driver.requireMuseSession(page, this.museUrl);
+    }
+    if (this.browsers.proxyKeyOf(accountId) !== proxy.cacheKey) {
+      throw new MuseError("browser_error", `The browser of Muse AI account '${accountId}' left its video proxy; the clip prompt was not sent.`);
+    }
+    return page;
+  }
+
+  /** Keeps the account's browser on the clip's proxy until the clip ends (BrowserManager.holdProxy), once per job. */
+  private holdClip(job: Pick<MuseJob, "id" | "accountId">, proxy: ParsedProxyConfig): void {
+    if (!this.clipHolds.has(job.id)) this.clipHolds.set(job.id, this.browsers.holdProxy(job.accountId, proxy));
+  }
+
+  private releaseClip(jobId: string): void {
+    this.clipHolds.get(jobId)?.();
+    this.clipHolds.delete(jobId);
+  }
+
+  /** A clip that has ended lets its account's browser go (holdClip). */
+  private settleClip(job: MuseJob): void {
+    if (ENDED.has(job.status)) this.releaseClip(job.id);
   }
 
   async refreshJob(
@@ -778,7 +907,7 @@ export class MuseService {
     waitSeconds: number,
     options: { onProgress?: ProgressReporter } = {},
   ): Promise<MuseJob> {
-    const job = await this.store.getJob(jobId);
+    const job = await this.reopenIfNoClip(await this.store.getJob(jobId));
     if (job.status === "completed" || job.status === "failed" || job.status === "needs_approval") {
       return job;
     }
@@ -796,28 +925,119 @@ export class MuseService {
       return job;
     }
 
-    await this.browsers.runExclusive(job.accountId, async () => {
-      const page = await this.browsers.pageFor(job.accountId);
-      await requireMuseSession(page, this.museUrl);
-      if (job.threadUrl) {
-        await openChat(page, this.museUrl, job.threadUrl);
-      }
-      const outcome = await pollAssistantReply(
-        page,
-        0,
-        Math.min(waitSeconds, MAX_MCP_TOOL_CALL_SECONDS) * 1_000,
-        options.onProgress,
-        {
-          ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
-          museUrl: this.museUrl,
-        },
-      );
-      if (outcome.finished) {
-        await this.finalizeJobFromOutcome(job, page, outcome);
-      }
-    });
+    // a clip is followed through its account's video proxy until Muse has made it (held there); its file comes on the own route
+    const clipProxy = job.kind === "video" ? this.clipProxyOf(await this.store.requireAccount(job.accountId)) : undefined;
+    if (clipProxy) this.holdClip(job, clipProxy);
+
+    // no worker follows this job here (this process started after it was submitted): its chat is found again — by its thread,
+    // else by the chat whose message is this job's prompt — and the reply to that message is read and downloaded
+    try {
+      await this.browsers.runExclusive(job.accountId, async () => {
+        // polls of one job queue up here: each reads the job as the poll before it left it, so a send is never repeated
+        Object.assign(job, await this.store.getJob(job.id));
+        if (ENDED.has(job.status)) return;
+        const page = clipProxy ? (await this.clipPage(job.accountId, clipProxy)).page : await this.browsers.pageFor(job.accountId);
+        await this.driver.requireMuseSession(page, this.museUrl);
+        const known = job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl) ? job.threadUrl : null;
+        // the job's own chat: its thread when that chat holds its prompt, else the chat that does (its prompt, start and end)
+        let mine: ReturnType<typeof replyForPrompt> | null = null;
+        if (known) {
+          await this.driver.openChat(page, this.museUrl, known);
+          mine = replyForPrompt((await this.driver.readMessages(page, 60)).messages, job.prompt);
+        }
+        const thread = mine?.found ? known : await this.findThreadOf(page, job.prompt);
+        const waitMs = Math.min(waitSeconds, MAX_MCP_TOOL_CALL_SECONDS) * 1_000;
+        if (!thread) {
+          // a prompt sent again a moment ago may not show in Muse's chat list yet: its chat is read again on the next poll
+          if (job.resentAt && Date.now() - Date.parse(job.resentAt) < RESEND_SETTLE_MS) return;
+          // Muse holds no chat with this prompt: it never reached Muse — sent now on a new chat of its own, never waited for
+          await this.resendOnNewChat(job, page, waitMs, options.onProgress, clipProxy);
+          return;
+        }
+        if (thread !== known) {
+          job.threadUrl = thread;
+          await this.store.saveJob(job);
+          await this.driver.openChat(page, this.museUrl, thread);
+          mine = replyForPrompt((await this.driver.readMessages(page, 60)).messages, job.prompt);
+        }
+        await this.followReply(job, page, mine?.assistantsBefore ?? 0, waitMs, options.onProgress, clipProxy);
+      });
+    } finally {
+      this.settleClip(await this.store.getJob(job.id).catch(() => job));
+    }
 
     return this.store.getJob(job.id);
+  }
+
+  /** A job whose prompt no chat of Muse holds: sent again on a new chat of its own (MAX_RESENDS times), then followed; else it fails. */
+  private async resendOnNewChat(job: MuseJob, page: MusePage, waitMs: number, onProgress?: ProgressReporter, clipProxy?: ParsedProxyConfig): Promise<void> {
+    const sends = (job.resends ?? 0) + 1;
+    if (sends > MAX_RESENDS) {
+      return void (await this.failJob(job, { code: "generation_failed", message: `Muse AI holds no chat with this prompt: it never reached Muse (sent ${sends} times).` }));
+    }
+    job.resends = sends;
+    job.resentAt = new Date().toISOString();
+    // counted before the send: a send that throws or a poll queued behind this one never sends it once more
+    await this.store.saveJob(job);
+    const sendPage = clipProxy ? await this.clipSessionPage(job.accountId, clipProxy) : page;
+    if (clipProxy) job.sentViaProxy = clipProxy.cacheKey;
+    this.logger.info("A Muse job's prompt never reached Muse: sent again on a new chat", { jobId: job.id, accountId: job.accountId, send: sends });
+    const sent = await this.driver.submitPrompt(sendPage, this.museUrl, formatMusePrompt({ kind: job.kind, prompt: job.prompt, ...(job.aspectRatio ? { aspectRatio: job.aspectRatio } : {}), referenceFiles: job.referenceFiles, outputDirectory: job.outputDirectory, download: job.download }), {
+      newThread: true,
+      ...(job.referenceFiles.length > 0 ? { attachmentPaths: job.referenceFiles } : {}),
+      waitForThreadIdMs: 20_000,
+    });
+    job.status = "running";
+    job.progress = 30;
+    job.threadUrl = sent.threadUrl;
+    await this.store.saveJob(job);
+    const read = await this.ownChat(job, sendPage, sent.beforeAssistantCount);
+    await this.followReply(job, read.page, read.before, waitMs, onProgress, clipProxy);
+  }
+
+  /** The job's own chat on `page` right after its send: the page and the replies before its prompt (`sentBefore` when not found). */
+  private async ownChat(job: MuseJob, page: MusePage, sentBefore = 0): Promise<{ page: MusePage; before: number }> {
+    if (!threadIdOf(job.threadUrl)) {
+      // the send gave no thread id (Muse named it late): its chat is found by its prompt and kept on the job
+      const found = await this.findThreadOf(page, job.prompt);
+      if (found) {
+        job.threadUrl = found;
+        await this.store.saveJob(job);
+      }
+    }
+    if (threadIdOf(job.threadUrl)) await this.driver.openChat(page, this.museUrl, job.threadUrl!);
+    const read = await this.driver.readMessages(page, 60).catch(() => null);
+    const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
+    return { page, before: mine?.found ? mine.assistantsBefore : sentBefore };
+  }
+
+  /** A clip Muse has made, read again on the account's own route (its proxy hold let go): that page and the clip's URLs there. */
+  private async ownRouteReply(job: MuseJob): Promise<{ page: MusePage; urls: string[]; error?: string }> {
+    this.releaseClip(job.id);
+    const page = await this.browsers.pageFor(job.accountId);
+    await this.driver.requireMuseSession(page, this.museUrl);
+    if (!threadIdOf(job.threadUrl)) return { page, urls: [] };
+    await this.driver.openChat(page, this.museUrl, job.threadUrl!);
+    const read = await this.driver.readMessages(page, 60).catch(() => null);
+    const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
+    if (!mine?.found) return { page, urls: [] };
+    const lazyUrls = typeof (page as { locator?: unknown }).locator === "function"
+      ? await revealLazyVideoUrlsInChat(page, mine.assistantsBefore).catch(() => [] as string[]) : [];
+    if (lazyUrls.length > 0) return { page, urls: lazyUrls };
+    const again = await this.driver.pollAssistantReply(page, mine.assistantsBefore, OWN_ROUTE_READ_MS, undefined, { expectMedia: "video", museUrl: this.museUrl });
+    return { page, urls: again.finished && !again.error ? again.mediaUrls : [], ...(again.error ? { error: again.error } : {}) };
+  }
+
+  /** The chat (thread URL) whose user message is this prompt, among the latest chats; null when none holds it. */
+  private async findThreadOf(page: MusePage, prompt: string): Promise<string | null> {
+    const { chats } = await this.driver.listChats(page, this.museUrl).catch(() => ({ chats: [] as MuseChatSummary[] }));
+    for (const chat of chats.slice(0, 12)) {
+      if (!chat.threadUrl) continue;
+      await this.driver.openChat(page, this.museUrl, chat.threadUrl).catch(() => undefined);
+      const read = await this.driver.readMessages(page, 20).catch(() => null);
+      if (read && replyForPrompt(read.messages, prompt).found) return chat.threadUrl;
+    }
+    return null;
   }
 
   async downloadJobMedia(jobId: string, outputDir?: string): Promise<MuseJob> {
@@ -829,17 +1049,18 @@ export class MuseService {
       return job;
     }
 
+    // a file is downloaded on the account's own route, never through the proxy (it carries the prompt's send only)
     await this.browsers.runExclusive(job.accountId, async () => {
       const page = await this.browsers.pageFor(job.accountId);
-      await requireMuseSession(page, this.museUrl);
+      await this.driver.requireMuseSession(page, this.museUrl);
       if (job.threadUrl) {
-        await openChat(page, this.museUrl, job.threadUrl);
+        await this.driver.openChat(page, this.museUrl, job.threadUrl);
       }
       const hasOnlyBlobUrls =
         job.mediaUrls.length === 0 || job.mediaUrls.every((url) => url.startsWith("blob:"));
       let urls = hasOnlyBlobUrls ? [] : job.mediaUrls;
       if (urls.length === 0) {
-        const read = await readMessages(page, 20);
+        const read = await this.driver.readMessages(page, 20);
         const latestMediaMsg = [...read.messages]
           .reverse()
           .find((item) => item.role === "assistant" && item.mediaUrls.length > 0);
@@ -848,7 +1069,7 @@ export class MuseService {
       if (urls.length === 0) {
         throw new MuseError("download_failed", `No downloadable media links found for job '${job.id}'.`);
       }
-      const dl = await downloadMediaUrls(page, urls, targetDir, {
+      const dl = await this.driver.downloadMediaUrls(page, urls, targetDir, {
         jobId: job.id,
         ...(job.fileName ? { stem: job.fileName } : {}),
         fallbackMediaType: job.kind === "video" ? "video" : "image",
@@ -885,9 +1106,9 @@ export class MuseService {
     const account = await this.store.requireAccount(accountId);
     return this.browsers.runExclusive(account.id, async () => {
       const page = await this.browsers.pageFor(account.id);
-      await requireMuseSession(page, this.museUrl);
+      await this.driver.requireMuseSession(page, this.museUrl);
       if (chatTarget) {
-        await openChat(page, this.museUrl, chatTarget);
+        await this.driver.openChat(page, this.museUrl, chatTarget);
       }
       await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
       await page.waitForTimeout(1_500);
@@ -902,39 +1123,102 @@ export class MuseService {
     onProgress?: ProgressReporter,
     releaseReservation = false,
     reopenThreadOnPollBrowser = false,
+    clipProxy?: ParsedProxyConfig,
   ): Promise<void> {
     try {
-      await this.browsers.runExclusive(accountId, async () => {
-        const job = await this.store.getJob(jobId);
-        const page = await this.browsers.pageFor(accountId);
-        if (reopenThreadOnPollBrowser) {
-          await requireMuseSession(page, this.museUrl);
-          if (job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl)) {
-            await openChat(page, this.museUrl, job.threadUrl);
+      const initialJob = await this.store.getJob(jobId);
+      const pollTimeoutMs = this.clipWait.pollTimeoutMs ?? (initialJob.kind === "video" ? 360_000 : 240_000);
+      const deadline = Date.now() + pollTimeoutMs;
+      let before = beforeAssistantCount;
+      let reopen = reopenThreadOnPollBrowser;
+      let forceReopenNext = false;
+
+      while (Date.now() < deadline) {
+        const tickResult = await this.browsers.runExclusive(accountId, async () => {
+          const job = await this.store.getJob(jobId);
+          if (ENDED.has(job.status)) return "done" as const;
+
+          // a clip is followed on its proxied browser (checked again; reopened on the proxy if it was not) until Muse has made it
+          let page: MusePage;
+          if (clipProxy) {
+            const r = await this.clipPage(accountId, clipProxy);
+            page = r.page;
+            reopen = reopen || r.relaunched;
           } else {
-            await openChat(page, this.museUrl, 0);
+            page = await this.browsers.pageFor(accountId);
           }
-        }
-        const pollTimeoutMs = job.kind === "video" ? 360_000 : 240_000;
-        const outcome = await pollAssistantReply(page, beforeAssistantCount, pollTimeoutMs, onProgress, {
-          ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
-          museUrl: this.museUrl,
-          onDebug: (info) => this.logger.debug("Poll tick", { jobId, ...info }),
+
+          if (reopen || forceReopenNext) {
+            await verifyAndSyncMuseSession(this.store, { id: accountId, connectionStatus: "connected" }, page, this.museUrl, this.driver.requireMuseSession);
+            if (job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl)) {
+              await this.driver.openChat(page, this.museUrl, job.threadUrl);
+            } else {
+              await this.driver.openChat(page, this.museUrl, 0);
+            }
+            reopen = false;
+            forceReopenNext = false;
+          }
+
+          // a picture / clip is read in its own chat only, from its own prompt on (another job of the account may have moved the page)
+          if ((job.kind === "image" || job.kind === "video") && job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl)) {
+            if (threadIdOf(pageUrlOf(page)) !== threadIdOf(job.threadUrl)) {
+              await verifyAndSyncMuseSession(this.store, { id: accountId, connectionStatus: "connected" }, page, this.museUrl, this.driver.requireMuseSession);
+              await this.driver.openChat(page, this.museUrl, job.threadUrl);
+            }
+            const read = await this.driver.readMessages(page, 60).catch(() => null);
+            const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
+            if (mine?.found) before = mine.assistantsBefore;
+          }
+
+          const remainingMs = Math.max(1_000, deadline - Date.now());
+          const tickBudgetMs = Math.min(2_500, remainingMs);
+          const outcome = await this.driver.pollAssistantReply(page, before, tickBudgetMs, onProgress, {
+            ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
+            museUrl: this.museUrl,
+            onDebug: (info) => this.logger.debug("Poll tick", { jobId: job.id, ...info }),
+          });
+          const next = await this.finalizeJobFromOutcome(job, page, outcome, clipProxy);
+          if (next === "refused" && clipProxy) {
+            const again = await this.autoResetAfterRefusal(job, clipProxy);
+            if (!again) return "done" as const;
+            before = again.before;
+            return "continue_now" as const;
+          }
+          if (next !== "waiting") return "done" as const;
+          return outcome.finished ? ("sleep_clip" as const) : ("sleep_tick" as const);
         });
-        await this.finalizeJobFromOutcome(job, page, outcome);
-      });
+
+        if (tickResult === "done" || Date.now() >= deadline) break;
+        if (tickResult === "continue_now") continue;
+        const sleepMs =
+          tickResult === "sleep_clip"
+            ? Math.min(this.clipWait.recheckMs, Math.max(0, deadline - Date.now()))
+            : Math.min(2_500, Math.max(0, deadline - Date.now()));
+        if (sleepMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, sleepMs));
+        }
+        if (clipProxy) {
+          const job = await this.store.getJob(jobId);
+          if (!ENDED.has(job.status)) this.holdClip(job, clipProxy);
+        }
+        forceReopenNext = tickResult === "sleep_clip";
+      }
+      await this.settleUnfinishedJobAtDeadline(jobId);
     } catch (error) {
       this.logger.warn("Background job monitor failed", {
         jobId,
         error: error instanceof Error ? error.message : String(error),
       });
       try {
+        // a Muse-reported failure ends the job; anything else (a page closed, a browser restart) leaves it for the next status call
         const job = await this.store.getJob(jobId);
-        job.status = "failed";
-        job.progress = 0;
-        job.errorCode = error instanceof MuseError ? error.code : "internal_error";
-        job.error = error instanceof Error ? error.message : String(error);
-        await this.store.saveJob(job);
+        if (error instanceof MuseError && MUSE_FAILURES.has(error.code)) {
+          job.status = "failed";
+          job.progress = 0;
+          job.errorCode = error.code;
+          job.error = error.message;
+          await this.store.saveJob(job);
+        }
       } catch {
         // Ignore secondary persistence failure.
       }
@@ -943,17 +1227,139 @@ export class MuseService {
       if (releaseReservation) {
         this.releaseAccount(accountId);
       }
+      this.settleClip(await this.store.getJob(jobId).catch(() => ({ id: jobId, status: "failed" }) as MuseJob));
     }
   }
 
+  /**
+   * Reads the reply to a job's prompt for up to `waitMs` and settles the job from it. A clip Muse answers in words while the clip is
+   * not in the chat yet («done, here is your video») is waited for: the chat is read again (on the same proxied page) until the clip is there.
+   * A refusal of clips for the account's region that came through the proxy resets the account's Muse agent once and sends the clip
+   * again on the same account (autoResetAfterRefusal).
+   */
+  private async followReply(
+    job: MuseJob,
+    page: MusePage,
+    beforeAssistantCount: number,
+    waitMs: number,
+    onProgress?: ProgressReporter,
+    clipProxy?: ParsedProxyConfig,
+  ): Promise<void> {
+    const deadline = Date.now() + waitMs;
+    let before = beforeAssistantCount;
+    for (;;) {
+      const outcome = await this.driver.pollAssistantReply(page, before, Math.max(1_000, deadline - Date.now()), onProgress, {
+        ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
+        museUrl: this.museUrl,
+        onDebug: (info) => this.logger.debug("Poll tick", { jobId: job.id, ...info }),
+      });
+      const next = await this.finalizeJobFromOutcome(job, page, outcome, clipProxy);
+      if (next === "refused" && clipProxy) {
+        const again = await this.autoResetAfterRefusal(job, clipProxy);
+        if (!again) return;
+        page = again.page;
+        before = again.before;
+        continue;
+      }
+      if (next !== "waiting" || Date.now() >= deadline) return;
+      // the clip is coming: the chat is read again shortly, through the clip's proxy
+      await new Promise((resolve) => setTimeout(resolve, Math.min(this.clipWait.recheckMs, Math.max(0, deadline - Date.now()))));
+      if (Date.now() >= deadline) return;
+      if (clipProxy) this.holdClip(job, clipProxy);
+      page = clipProxy ? (await this.clipPage(job.accountId, clipProxy)).page : await this.browsers.pageFor(job.accountId);
+      if (job.threadUrl && /\/thread\/[0-9a-f-]{8,}/i.test(job.threadUrl)) {
+        await this.driver.openChat(page, this.museUrl, job.threadUrl).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Muse refused a clip for the account's region. Sent through the account's video proxy (proven: the page that sent it was on the
+   * proxy, and still is) and not reset yet in this refusal episode → "refused": the caller resets the account's Muse agent through the
+   * proxy and sends the clip again. Otherwise the job fails with that reason (the account is then marked: its clips go elsewhere).
+   */
+  private async clipRefused(job: MuseJob, text: string, clipProxy?: ParsedProxyConfig): Promise<"refused" | "done"> {
+    // proven: the prompt went out on the proxied page (its proxy checked right before the send); the reply is read on the own route
+    const proven = !!clipProxy && job.sentViaProxy === clipProxy.cacheKey;
+    const account = (await this.store.listAccounts()).accounts.find((item) => item.id === job.accountId);
+    if (proven && !job.autoReset && !account?.videoAutoResetAt) return "refused";
+    job.status = "failed";
+    job.progress = 0;
+    job.reply = text;
+    job.errorCode = "access_unavailable";
+    job.error = !proven
+      ? `Muse AI answered that video generation isn't available in this account's region (${job.accountId}).`
+      : job.autoReset
+        ? `Muse AI answered that video generation isn't available in this account's region (${job.accountId}) again after Deti reset its Muse agent through the video proxy ${clipProxy!.maskedUrl}: Muse keeps the region on the account, so its clips go to another account.`
+        : `Muse AI answered that video generation isn't available in this account's region (${job.accountId}) through the video proxy ${clipProxy!.maskedUrl}; it was already reset once since its last clip, so its clips go to another account.`;
+    await this.store.saveJob(job);
+    return "done";
+  }
+
+  /**
+   * The owner's rule (2026-12-04): a refusal through the proxy resets that account's Muse agent through the same proxy (once per
+   * refusal episode, logged), then the same clip is sent again on that account. Null = the job failed (saved); else the page and the
+   * reply count the new prompt is followed from.
+   */
+  private async autoResetAfterRefusal(job: MuseJob, clipProxy: ParsedProxyConfig): Promise<{ page: MusePage; before: number } | null> {
+    job.autoReset = true;
+    await this.store.setVideoAutoReset(job.accountId, new Date().toISOString());
+    this.logger.info("Muse refused a clip sent through the video proxy: resetting the account's Muse agent through it", {
+      accountId: job.accountId,
+      jobId: job.id,
+      proxy: clipProxy.maskedUrl,
+    });
+    const fail = async (why: string) => {
+      job.status = "failed";
+      job.progress = 0;
+      job.errorCode = "access_unavailable";
+      job.error = `Muse AI answered that video generation isn't available in this account's region (${job.accountId}); the automatic reset of its Muse agent through the video proxy did not finish: ${why.slice(0, 200)}`;
+      await this.store.saveJob(job);
+      return null;
+    };
+    try {
+      const page = await this.clipSessionPage(job.accountId, clipProxy);
+      const outcome = await this.driver.resetMuseOnPage(page, this.museUrl, { dryRun: false });
+      if (!outcome.reset) return await fail("Muse's reset control was not found");
+      await this.store.setVideoUnavailable(job.accountId, null).catch(() => undefined);
+      // the same clip again on the same account, sent from the proxied page (checked right before the send)
+      const sendPage = await this.clipSessionPage(job.accountId, clipProxy);
+      job.sentViaProxy = clipProxy.cacheKey;
+      const sent = await this.driver.submitPrompt(sendPage, this.museUrl, formatMusePrompt({ kind: job.kind, prompt: job.prompt, ...(job.aspectRatio ? { aspectRatio: job.aspectRatio } : {}), referenceFiles: job.referenceFiles, outputDirectory: job.outputDirectory, download: job.download }), {
+        newThread: true,
+        ...(job.referenceFiles.length > 0 ? { attachmentPaths: job.referenceFiles } : {}),
+        // its own chat is followed by its thread id: without it the job would read Muse's home page forever
+        waitForThreadIdMs: 20_000,
+      });
+      job.status = "running";
+      job.progress = 30;
+      job.threadUrl = sent.threadUrl;
+      delete job.reply;
+      delete job.error;
+      delete job.errorCode;
+      delete job.clipPendingSince;
+      await this.store.saveJob(job);
+      return await this.ownChat(job, sendPage, sent.beforeAssistantCount);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Settles a job from what Muse answered. "waiting": still running (the next read follows it — a clip Muse answered in words before
+   * it is in the chat is waited for, never failed); "refused": a clip refused for the account's region through its proxy, not reset
+   * yet (the caller resets); "done": settled (completed, failed with Muse's own words, or waiting on an in-app approval).
+   */
   private async finalizeJobFromOutcome(
     job: MuseJob,
-    page: Parameters<typeof downloadMediaUrls>[0],
+    page: MusePage,
     outcome: Awaited<ReturnType<typeof pollAssistantReply>>,
-  ): Promise<void> {
+    clipProxy?: ParsedProxyConfig,
+  ): Promise<"waiting" | "refused" | "done"> {
     if (outcome.threadUrl && !/\/thread\/new(?:[/?#]|$)/i.test(outcome.threadUrl)) {
       job.threadUrl = outcome.threadUrl;
     }
+    const clip = job.kind === "video";
 
     if (outcome.needsApproval) {
       job.status = "needs_approval";
@@ -963,28 +1369,20 @@ export class MuseService {
       job.errorCode = "needs_approval";
       job.error = "Muse AI is waiting on an in-app approval prompt in the browser window.";
       await this.store.saveJob(job);
-      return;
+      return "done";
     }
 
     if (outcome.error) {
-      const classified = buildFailureFromErrorText(outcome.error);
-      job.status = "failed";
-      job.progress = 0;
+      if (clip && isVideoRegionRefusal(outcome.error)) return this.clipRefused(job, outcome.error, clipProxy);
       job.reply = outcome.reply;
-      job.errorCode = classified.code;
-      job.error = classified.message;
-      await this.store.saveJob(job);
-      return;
+      return this.failJob(job, buildFailureFromErrorText(outcome.error));
     }
 
     if (!outcome.finished) {
-      job.status = "failed";
-      job.progress = 0;
+      job.status = "running";
       job.reply = outcome.reply;
-      job.errorCode = "timeout";
-      job.error = "Muse AI did not finish generating a reply before the timeout expired.";
       await this.store.saveJob(job);
-      return;
+      return "waiting";
     }
 
     job.reply = outcome.reply;
@@ -992,35 +1390,122 @@ export class MuseService {
 
     if ((job.kind === "image" || job.kind === "video") && outcome.mediaUrls.length === 0) {
       const replySummary = outcome.reply.trim();
+      if (clip && isVideoRegionRefusal(replySummary)) return this.clipRefused(job, replySummary, clipProxy);
+      if (clip && (outcome.pendingVideoCard || /video\s+duration\s*:/i.test(replySummary)) && threadIdOf(job.threadUrl)) {
+        const own = await this.ownRouteReply(job);
+        if (own.error) {
+          return isVideoRegionRefusal(own.error) ? this.clipRefused(job, own.error, clipProxy) : this.failJob(job, buildFailureFromErrorText(own.error));
+        }
+        if (own.urls.length > 0) return this.completeWithUrls(job, own.page, own.urls);
+      }
+      if (clip && (replySummary || outcome.pendingVideoCard)) {
+        const pending = evaluatePendingClipFailure(replySummary, Boolean(outcome.pendingVideoCard), job.clipPendingSince, Date.now(), this.clipWait);
+        job.clipPendingSince = pending.clipPendingSince;
+        return pending.failure ? this.failJob(job, pending.failure) : this.keepClipWaiting(job);
+      }
       const classified = replySummary ? buildFailureFromErrorText(replySummary) : undefined;
-      job.status = "failed";
-      job.progress = 0;
-      job.errorCode = classified?.code ?? "generation_failed";
-      job.error =
-        replySummary.slice(0, 400) ||
-        `Muse AI finished replying without producing any ${job.kind} output.`;
-      await this.store.saveJob(job);
-      return;
+      return this.failJob(job, {
+        code: classified?.code ?? "generation_failed",
+        message: replySummary.slice(0, 400) || `Muse AI finished replying without producing any ${job.kind} output.`,
+      });
     }
 
-    if (job.download && outcome.mediaUrls.length > 0) {
-      job.status = "downloading";
-      job.progress = 90;
-      await this.store.saveJob(job);
+    if (outcome.mediaUrls.length > 0) {
+      const own = job.download && clip && clipProxy ? await this.ownRouteReply(job) : { page, urls: outcome.mediaUrls };
+      if (own.error) return this.failJob(job, buildFailureFromErrorText(own.error));
+      if (own.urls.length === 0) return this.keepClipWaiting(job);
+      return this.completeWithUrls(job, own.page, own.urls);
+    }
 
-      const dl = await downloadMediaUrls(page, outcome.mediaUrls, job.outputDirectory, {
-        jobId: job.id,
-        ...(job.fileName ? { stem: job.fileName } : {}),
-        fallbackMediaType: job.kind === "video" ? "video" : "image",
+    return this.completeWithUrls(job, page, []);
+  }
+
+  private async failJob(job: MuseJob, err: { code: MuseJob["errorCode"]; message: string }): Promise<"done"> {
+    job.status = "failed";
+    job.progress = 0;
+    if (err.code !== undefined) job.errorCode = err.code;
+    else delete job.errorCode;
+    job.error = err.message;
+    await this.store.saveJob(job);
+    return "done";
+  }
+
+  private async keepClipWaiting(job: MuseJob): Promise<"waiting"> {
+    job.status = "running"; job.progress = Math.max(job.progress, 60);
+    await this.store.saveJob(job);
+    return "waiting";
+  }
+
+  private async completeWithUrls(job: MuseJob, page: MusePage, urls: string[]): Promise<"done" | "waiting"> {
+    const clip = job.kind === "video";
+    job.mediaUrls = urls;
+    if (job.download && urls.length > 0) {
+      job.status = "downloading"; job.progress = 90;
+      await this.store.saveJob(job);
+      const dl = await this.driver.downloadMediaUrls(page, urls, job.outputDirectory, {
+        jobId: job.id, ...(job.fileName ? { stem: job.fileName } : {}), fallbackMediaType: clip ? "video" : "image",
       });
       job.downloadedFiles = dl.savedPaths;
       job.mediaProbe = dl.probes;
+      if (clip) {
+        const keep = dl.probes.map(isVideoProbe);
+        for (const [i, file] of dl.savedPaths.entries()) if (!keep[i]) rmSync(file, { force: true });
+        job.downloadedFiles = dl.savedPaths.filter((_, i) => keep[i]);
+        job.mediaProbe = dl.probes.filter((_, i) => keep[i]);
+        if (job.downloadedFiles.length === 0) { job.mediaUrls = []; return this.keepClipWaiting(job); }
+      }
     }
-
-    job.status = "completed";
-    job.progress = 100;
+    job.status = "completed"; job.progress = 100; delete job.clipPendingSince;
     await this.store.saveJob(job);
+    return "done";
   }
+
+  private async settleUnfinishedJobAtDeadline(jobId: string): Promise<void> {
+    const latest = await this.store.getJob(jobId);
+    if (ENDED.has(latest.status)) return;
+    if (latest.kind === "video" && threadIdOf(latest.threadUrl)) {
+      const own = await this.ownRouteReply(latest).catch(() => null);
+      if (own && own.urls.length > 0) await this.completeWithUrls(latest, own.page, own.urls);
+    }
+    const afterOwn = await this.store.getJob(jobId);
+    if (!ENDED.has(afterOwn.status)) {
+      await this.failJob(afterOwn, { code: "timeout", message: "Muse AI did not produce a finished video within the polling window." });
+    }
+  }
+}
+
+/** A job that will not change any more. */
+const ENDED = new Set<string>(["completed", "failed", "needs_approval"]);
+/** Wait cadences and failure thresholds for pending Muse video jobs. */
+export const CLIP_WAIT = { recheckMs: 20_000, notFoundMs: 120_000, staticNoCardMs: 45_000 } as const;
+/** The thread id of a Muse URL (null for the home or a new chat). */
+function pageUrlOf(page: MusePage): string {
+  try {
+    return page.url();
+  } catch {
+    return "";
+  }
+}
+
+function threadIdOf(url: string | undefined): string | null {
+  return /\/thread\/([0-9a-f-]{8,})/i.exec(url ?? "")?.[1]?.toLowerCase() ?? null;
+}
+/** How long a made clip's chat is read on the account's own route for its file before the next status call tries again. */
+const OWN_ROUTE_READ_MS = 90_000;
+/** How many times a job whose prompt never reached Muse is sent again on a new chat before it fails. */
+const MAX_RESENDS = 2;
+/** How long after a resend its chat is only waited for, never sent again (Muse may list a new chat late). */
+export const RESEND_SETTLE_MS = 5 * 60_000;
+
+/** A downloaded file that is a video (by its content type or its probe); a picture never is. */
+export function isVideoProbe(p: MediaProbe | undefined): boolean {
+  if (!p) return false;
+  return /^video\//i.test(p.mime) || /\b(?:mov|mp4|m4a|3gp|matroska|webm)\b/i.test(p.format ?? "");
+}
+
+/** A clip job marked completed without a video file (a picture taken as its result, 4 Dec 2026): it is not done. */
+export function completedWithoutClip(job: MuseJob): boolean {
+  return job.kind === "video" && job.status === "completed" && !(job.mediaProbe ?? []).some(isVideoProbe);
 }
 
 export function formatMusePrompt(request: MuseJobRequest): string {
@@ -1038,4 +1523,25 @@ export function formatMusePrompt(request: MuseJobRequest): string {
     parts.push(`Generate a video${ratioPart}: ${request.prompt}`);
   }
   return parts.join(" ");
+}
+
+/** Errors Muse itself reports for a job (the others are this process's own troubles: the job is followed again). */
+const MUSE_FAILURES = new Set<string>(["generation_failed", "blocked_prompt", "quota_exceeded", "needs_login", "needs_approval", "access_unavailable"]);
+
+/**
+ * In a chat's messages: the user message that is this prompt (its first 80 characters, spacing ignored) and how many assistant
+ * messages came before it — the reply after it is the job's. `found` false when no user message is this prompt.
+ */
+export function replyForPrompt(messages: MuseMessageItem[], prompt: string): { found: boolean; assistantsBefore: number; reply: MuseMessageItem | null } {
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const whole = norm(prompt);
+  // its start AND its end: prompts of one batch share a long common start (the style), so the start alone matches another job's
+  const head = whole.slice(0, 80);
+  const tail = whole.slice(-80);
+  let userAt = -1;
+  messages.forEach((m, i) => { if (m.role === "user" && head && norm(m.text).includes(head) && norm(m.text).includes(tail)) userAt = i; });
+  if (userAt < 0) return { found: false, assistantsBefore: 0, reply: null };
+  const assistantsBefore = messages.slice(0, userAt).filter((m) => m.role === "assistant").length;
+  const reply = messages.slice(userAt + 1).find((m) => m.role === "assistant") ?? null;
+  return { found: true, assistantsBefore, reply };
 }

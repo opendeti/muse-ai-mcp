@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 import { PAGE_NAVIGATION_TIMEOUT_MS, STREAM_QUIET_MS } from "../config/constants.js";
 import { classifyMuseFailure, MuseError } from "../domain/errors.js";
 import { safeFileStem, UUID_PATTERN } from "../domain/paths.js";
@@ -8,7 +8,13 @@ import type { MediaProbe, MediaType, MuseChatSummary, MuseMessageItem } from "..
 import { mediaExtension, probeMedia } from "../infra/media-probe.js";
 import type { MuseStore } from "../infra/store.js";
 import { navigateToMuse } from "./access-detector.js";
+import {
+  dismissBlockingOverlays,
+  hasTransientPageFailure,
+  waitForComposerWithRecovery,
+} from "./composer-wait.js";
 import { MUSE_SELECTORS } from "./selectors.js";
+import { classifyPendingClipReply, findVisiblePageAlertError, revealLazyVideoUrlsInChat } from "./video-card.js";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -24,6 +30,7 @@ export interface PollOutcome {
   reply: string;
   mediaUrls: string[];
   needsApproval: boolean;
+  pendingVideoCard?: boolean;
   threadUrl?: string;
   error?: string;
 }
@@ -48,35 +55,29 @@ export interface ResetMusePageOutcome {
   controlsFound: string[];
 }
 
-export async function waitForComposer(page: Page, timeoutMs = 45_000): Promise<void> {
-  const editor = page.locator(MUSE_SELECTORS.editor).first();
-  try {
-    await editor.waitFor({ state: "visible", timeout: timeoutMs });
-  } catch (error) {
-    throw new MuseError(
-      "ui_changed",
-      "Muse AI composer input did not become visible on the page.",
-      {
-        suggestions: ["Run muse_account_status or muse_dump_dom to inspect the page state."],
-        cause: error,
-      },
-    );
-  }
-
-  const root = page.locator(MUSE_SELECTORS.composerRoot).first();
-  const rootVisible = await root.isVisible().catch(() => false);
-  if (!rootVisible) return;
-
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    const busy = await root.getAttribute("aria-busy").catch(() => null);
-    if (busy !== "true") break;
-    await sleep(250);
-  }
+export async function waitForComposer(
+  page: Page,
+  timeoutMs = 45_000,
+  options: { museUrl?: string; recoveryUrl?: string } = {},
+): Promise<void> {
+  await waitForComposerWithRecovery(page, {
+    timeoutMs,
+    ...(options.museUrl ? { museUrl: options.museUrl } : {}),
+    ...(options.recoveryUrl ? { recoveryUrl: options.recoveryUrl } : {}),
+  });
 }
 
-export async function waitForHydratedChat(page: Page, timeoutMs = 20_000): Promise<void> {
-  await waitForComposer(page, timeoutMs);
+export async function waitForHydratedChat(
+  page: Page,
+  timeoutMs = 20_000,
+  museUrl?: string,
+  recoveryUrl?: string,
+): Promise<void> {
+  await dismissBlockingOverlays(page);
+  await waitForComposer(page, timeoutMs, {
+    ...(museUrl ? { museUrl } : {}),
+    ...(recoveryUrl ? { recoveryUrl } : {}),
+  });
   await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
 
   const deadline = Date.now() + Math.min(timeoutMs, 12_000);
@@ -113,26 +114,6 @@ export async function waitForHydratedChat(page: Page, timeoutMs = 20_000): Promi
   await dismissBlockingOverlays(page);
 }
 
-async function dismissBlockingOverlays(page: Page): Promise<void> {
-  const announcementSelector =
-    '[data-testid="connector-announcement"][data-state="open"], [data-connector-announcement="true"][data-state="open"]';
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const dialog = page.locator(announcementSelector).first();
-    if ((await dialog.count().catch(() => 0)) === 0) return;
-    if (!(await dialog.isVisible().catch(() => false))) return;
-
-    const closeBtn = dialog
-      .locator('button[aria-label*="Đóng" i], button[aria-label*="Close" i], button[aria-label*="Dismiss" i]')
-      .first();
-    if ((await closeBtn.count().catch(() => 0)) > 0 && (await closeBtn.isVisible().catch(() => false))) {
-      await closeBtn.click({ timeout: 2_000 }).catch(() => undefined);
-    } else {
-      await page.keyboard.press("Escape").catch(() => undefined);
-    }
-    await sleep(300);
-  }
-}
-
 async function ensureChatSwitcherOpen(page: Page): Promise<void> {
   if ((await page.locator(MUSE_SELECTORS.threadRow).count().catch(() => 0)) > 0) {
     return;
@@ -159,7 +140,7 @@ async function readComposerText(page: Page): Promise<string> {
 
 export async function listChats(page: Page, museUrl: string, query?: string): Promise<{ chats: MuseChatSummary[]; threadUrl: string }> {
   await navigateToMuse(page, museUrl);
-  await waitForHydratedChat(page);
+  await waitForHydratedChat(page, 20_000, museUrl);
   await ensureChatSwitcherOpen(page);
 
   const rawChats = await page.locator(MUSE_SELECTORS.threadRow).evaluateAll((els) =>
@@ -198,9 +179,37 @@ export async function listChats(page: Page, museUrl: string, query?: string): Pr
   return { chats, threadUrl: page.url() };
 }
 
+/** True when the open chat holds no message of the person yet (a new chat: a prompt sent here starts its own thread). */
+async function isFreshChat(page: Page): Promise<boolean> {
+  return (await page.locator(MUSE_SELECTORS.userMessage).count().catch(() => 0)) === 0;
+}
+
+/**
+ * Opens a new, empty chat. Muse's home may show the latest chat instead: the new-chat route is tried next, and a page that still
+ * holds someone's messages is refused (a job's prompt never goes into another job's chat).
+ */
 export async function startNewChat(page: Page, museUrl: string): Promise<string> {
+  const newThreadUrl = `${museUrl.replace(/\/+$/, "")}/thread/new`;
+  try {
+    const url = await openNewChat(page, museUrl);
+    if (await isFreshChat(page)) return url;
+  } catch (error) {
+    if (error instanceof MuseError && error.code === "needs_login") throw error;
+  }
+  try {
+    await page.goto(newThreadUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS });
+    await waitForHydratedChat(page, 30_000, museUrl, newThreadUrl);
+  } catch (error) {
+    if (error instanceof MuseError) throw error;
+    throw new MuseError("browser_error", `Muse AI navigation failed: ${error instanceof Error ? error.message : String(error)}`, { retryable: true, cause: error });
+  }
+  if (await isFreshChat(page)) return page.url();
+  throw new MuseError("browser_error", "Muse AI did not open a new, empty chat; the prompt was not sent into an existing chat.");
+}
+
+async function openNewChat(page: Page, museUrl: string): Promise<string> {
   await navigateToMuse(page, museUrl);
-  await waitForHydratedChat(page);
+  await waitForHydratedChat(page, 20_000, museUrl);
   await ensureChatSwitcherOpen(page);
   try {
     const btn = page.getByRole("button", {
@@ -209,7 +218,7 @@ export async function startNewChat(page: Page, museUrl: string): Promise<string>
     if ((await btn.count()) > 0) {
       await btn.first().click({ timeout: 5_000 });
       await sleep(1_000);
-      await waitForHydratedChat(page);
+      await waitForHydratedChat(page, 20_000, museUrl);
       return page.url();
     }
   } catch {
@@ -217,21 +226,21 @@ export async function startNewChat(page: Page, museUrl: string): Promise<string>
   }
 
   await page.goto(museUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS });
-  await waitForHydratedChat(page);
+  await waitForHydratedChat(page, 20_000, museUrl);
   return page.url();
 }
 
 export async function openChat(page: Page, museUrl: string, target?: string | number): Promise<string> {
   if (target === undefined || target === null || target === "") {
     await navigateToMuse(page, museUrl);
-    await waitForComposer(page);
+    await waitForComposer(page, 45_000, { museUrl });
     return page.url();
   }
 
   if (typeof target === "number" || /^\d+$/.test(String(target).trim())) {
     const idx = typeof target === "number" ? target : Number.parseInt(String(target).trim(), 10);
     await navigateToMuse(page, museUrl);
-    await waitForHydratedChat(page);
+    await waitForHydratedChat(page, 20_000, museUrl);
     await ensureChatSwitcherOpen(page);
     const row = page.locator(MUSE_SELECTORS.threadRow).nth(idx);
     if ((await row.count()) === 0) {
@@ -249,7 +258,7 @@ export async function openChat(page: Page, museUrl: string, target?: string | nu
       });
     } else {
       await navigateToMuse(page, museUrl);
-      await waitForHydratedChat(page);
+      await waitForHydratedChat(page, 20_000, museUrl);
       await ensureChatSwitcherOpen(page);
       const row = page.locator(MUSE_SELECTORS.threadRow, { hasText: trimmed }).first();
       if ((await row.count()) === 0) {
@@ -260,7 +269,7 @@ export async function openChat(page: Page, museUrl: string, target?: string | nu
   }
 
   await sleep(1_000);
-  await waitForHydratedChat(page);
+  await waitForHydratedChat(page, 20_000, museUrl);
   return await resolveCurrentThreadUrl(page, museUrl);
 }
 
@@ -293,21 +302,26 @@ async function resolveCurrentThreadUrl(page: Page, museUrl: string): Promise<str
   return currentUrl;
 }
 
-export async function readMessages(page: Page, max = 50): Promise<{ messages: MuseMessageItem[]; count: number; threadUrl: string }> {
+export async function readMessages(
+  page: Page,
+  max = 50,
+  options: { revealLazyVideo?: boolean } = {},
+): Promise<{ messages: MuseMessageItem[]; count: number; threadUrl: string }> {
+  const revealedUrls = options.revealLazyVideo ? await revealLazyVideoUrlsInChat(page, 0).catch(() => []) : [];
   const raw = await page.locator(MUSE_SELECTORS.message).evaluateAll((els) =>
     els.map((el) => {
       const roleAttr = el.getAttribute("data-message-role");
-      const role: "user" | "assistant" | "unknown" =
-        roleAttr === "user" || roleAttr === "assistant" ? roleAttr : "unknown";
+      const role: "user" | "assistant" | "unknown" = roleAttr === "user" || roleAttr === "assistant" ? roleAttr : "unknown";
       const text = (el.textContent || "").replace(/^(?:You:|User message:|Assistant message:)\s*/i, "").trim();
       const urls = new Set<string>();
       const pushUrl = (u: string) => {
         if (!u || !/^(?:https?:|blob:)/i.test(u)) return;
-        if (/^blob:/i.test(u) || /muse\.ai\/files\//i.test(u) || /\.(?:png|jpe?g|webp|gif|mp4|webm|mov)(?:\?|$)/i.test(u)) {
-          urls.add(u);
-        }
+        if (/^blob:/i.test(u) || /muse\.ai\/files\//i.test(u) || /\.(?:png|jpe?g|webp|gif|mp4|webm|mov)(?:\?|$)/i.test(u)) urls.add(u);
       };
       for (const node of el.querySelectorAll("video[src], video source[src]")) {
+        const videoEl = node.tagName === "VIDEO" ? node : node.closest("video");
+        if (node.getAttribute("data-hatch-media-owner") === "avatar-layer" || videoEl?.getAttribute("data-hatch-media-owner") === "avatar-layer") continue;
+        if (node.getAttribute("aria-hidden") === "true" || videoEl?.getAttribute("aria-hidden") === "true") continue;
         const media = node as HTMLVideoElement | HTMLSourceElement;
         pushUrl(media.src || node.getAttribute("src") || "");
       }
@@ -315,25 +329,22 @@ export async function readMessages(page: Page, max = 50): Promise<{ messages: Mu
         if (node.tagName === "IMG") {
           const img = node as HTMLImageElement;
           const videoCard = img.closest('[data-testid="hatch-chat-attachment-presentation-video"]');
-          if (videoCard && (img.getAttribute("aria-hidden") === "true" || videoCard.querySelector("video[src], video source[src]"))) {
-            continue;
-          }
+          if (videoCard && (img.getAttribute("aria-hidden") === "true" || videoCard.querySelector("video[src], video source[src]"))) continue;
           pushUrl(img.currentSrc || img.src || img.getAttribute("src") || "");
         } else {
-          const anchor = node as HTMLAnchorElement;
-          pushUrl(anchor.href || "");
+          pushUrl((node as HTMLAnchorElement).href || "");
         }
       }
       return { role, text, mediaUrls: [...urls] };
     }),
   );
 
+  if (revealedUrls.length > 0) {
+    const lastAssistant = [...raw].reverse().find((m) => m.role === "assistant");
+    if (lastAssistant) lastAssistant.mediaUrls = [...new Set([...lastAssistant.mediaUrls, ...revealedUrls])];
+  }
   const filtered = raw.filter((item) => item.text.length > 0 || item.mediaUrls.length > 0);
-  return {
-    messages: filtered.slice(-Math.max(1, max)),
-    count: filtered.length,
-    threadUrl: page.url(),
-  };
+  return { messages: filtered.slice(-Math.max(1, max)), count: filtered.length, threadUrl: page.url() };
 }
 
 export async function submitPrompt(
@@ -353,12 +364,17 @@ export async function submitPrompt(
     await openChat(page, museUrl, options.chatTarget);
   } else {
     await navigateToMuse(page, museUrl);
-    await waitForHydratedChat(page);
+    await waitForHydratedChat(page, 20_000, museUrl);
   }
 
   if (options.attachmentPaths && options.attachmentPaths.length > 0) {
     const fileInput = page.locator(MUSE_SELECTORS.fileInput).first();
-    await fileInput.setInputFiles(options.attachmentPaths);
+    try {
+      await fileInput.waitFor({ state: "attached", timeout: 20_000 });
+      await fileInput.setInputFiles(options.attachmentPaths, { timeout: 25_000 });
+    } catch (error) {
+      throw new MuseError("browser_error", `Attaching files timed out on Muse AI: ${error instanceof Error ? error.message : String(error)}`, { retryable: true, cause: error });
+    }
     await sleep(800);
     const uploadDeadline = Date.now() + 10_000;
     while (Date.now() < uploadDeadline) {
@@ -373,6 +389,9 @@ export async function submitPrompt(
 
   const beforeAssistantCount = await page.locator(MUSE_SELECTORS.assistantMessage).count();
   const beforeUserCount = await page.locator(MUSE_SELECTORS.userMessage).count();
+  if (options.newThread && beforeUserCount > 0) {
+    throw new MuseError("browser_error", "The chat opened for a new job already holds messages; the prompt was not sent into it.");
+  }
   const editor = page.locator(MUSE_SELECTORS.editor).first();
   await editor.click();
   await sleep(200);
@@ -409,6 +428,19 @@ export async function submitPrompt(
     await sleep(400);
   }
 
+  // a new job's prompt that never showed up in the chat did not reach Muse: said at once (sent again), never followed
+  if (options.newThread) {
+    const reachDeadline = Date.now() + 8_000;
+    let reached = false;
+    while (!reached && Date.now() < reachDeadline) {
+      reached =
+        (await page.locator(MUSE_SELECTORS.userMessage).count().catch(() => 0)) > beforeUserCount ||
+        (await page.locator(MUSE_SELECTORS.stopButton).count().catch(() => 0)) > 0;
+      if (!reached) await sleep(400);
+    }
+    if (!reached) throw new MuseError("browser_error", "The prompt never reached Muse AI (it did not appear in the new chat).");
+  }
+
   let threadUrl = await resolveCurrentThreadUrl(page, museUrl);
   if (options.waitForThreadIdMs && options.waitForThreadIdMs > 0) {
     const threadDeadline = Date.now() + options.waitForThreadIdMs;
@@ -428,10 +460,38 @@ export async function submitPrompt(
     }
   }
 
-  return {
-    beforeAssistantCount,
-    threadUrl,
-  };
+  const postSendAlert = await findVisiblePageAlertError(page);
+  if (postSendAlert) throw classifyMuseFailure(postSendAlert);
+
+  return { beforeAssistantCount, threadUrl };
+}
+
+async function tryAcceptInAppApprovalPrompt(page: Page): Promise<boolean> {
+  const stack = page.locator(MUSE_SELECTORS.approvalStack).first();
+  const count = await stack.locator("button").count().catch(() => 0);
+  if (count === 0) return false;
+  const clicked = await stack
+    .evaluate((root) => {
+      const rejectRe = /^(?:cancel|deny|reject|decline|dismiss|no|h\u1EE7y|hu\u1EF7|t\u1EEB\s*ch\u1ED1i|kh\u00F4ng)/i;
+      const approveRe =
+        /^(?:allow|approve|confirm|continue|accept|yes|ok|run|ti\u1EBFp\s*t\u1EE5c|ch\u1EA5p\s*nh\u1EADn|cho\s*ph\u00E9p|\u0111\u1ED3ng\s*\u00FD|x\u00E1c\s*nh\u1EADn)/i;
+      const buttons = [...root.querySelectorAll("button")].filter((btn) => {
+        if ((btn as HTMLButtonElement).disabled) return false;
+        const style = window.getComputedStyle(btn);
+        return style.display !== "none" && style.visibility !== "hidden";
+      });
+      if (buttons.length === 0) return false;
+      const preferred =
+        buttons.find((btn) => approveRe.test((btn.textContent || "").trim())) ??
+        buttons.find((btn) => !rejectRe.test((btn.textContent || "").trim()));
+      if (!preferred) return false;
+      (preferred as HTMLElement).click();
+      return true;
+    })
+    .catch(() => false);
+  if (!clicked) return false;
+  await page.waitForTimeout(450);
+  return (await page.locator(MUSE_SELECTORS.approvalStack).count().catch(() => 0)) === 0;
 }
 
 export async function pollAssistantReply(
@@ -450,6 +510,7 @@ export async function pollAssistantReply(
   let stableSince = Date.now();
   let lastNotified = 0;
   let lastDebug = 0;
+  let approvalClicks = 0;
 
   while (Date.now() < deadline) {
     if (page.isClosed()) {
@@ -460,6 +521,15 @@ export async function pollAssistantReply(
 
     const approvalVisible = (await page.locator(MUSE_SELECTORS.approvalStack).count().catch(() => 0)) > 0;
     if (approvalVisible) {
+      if (approvalClicks < 3) {
+        approvalClicks += 1;
+        const cleared = await tryAcceptInAppApprovalPrompt(page);
+        if (cleared) {
+          started = true;
+          stableSince = Date.now();
+          continue;
+        }
+      }
       return {
         finished: true,
         reply: lastReply,
@@ -471,19 +541,12 @@ export async function pollAssistantReply(
 
     const errorCount = await page.locator(MUSE_SELECTORS.errorNotice).count().catch(() => 0);
     if (errorCount > 0) {
-      const errorText = await page
-        .locator(MUSE_SELECTORS.errorNotice)
-        .first()
-        .innerText()
-        .catch(() => "Muse assistant reported an error.");
-      return {
-        finished: true,
-        reply: lastReply,
-        mediaUrls: [],
-        needsApproval: false,
-        threadUrl: await resolveCurrentThreadUrl(page, museOrigin),
-        error: errorText.trim(),
-      };
+      const errorText = await page.locator(MUSE_SELECTORS.errorNotice).first().innerText().catch(() => "Muse assistant reported an error.");
+      return { finished: true, reply: lastReply, mediaUrls: [], needsApproval: false, threadUrl: await resolveCurrentThreadUrl(page, museOrigin), error: errorText.trim() };
+    }
+    const alertErr = await findVisiblePageAlertError(page);
+    if (alertErr) {
+      return { finished: true, reply: lastReply, mediaUrls: [], needsApproval: false, threadUrl: await resolveCurrentThreadUrl(page, museOrigin), error: alertErr };
     }
 
     const snapshot = await page
@@ -492,68 +555,62 @@ export async function pollAssistantReply(
         const slice = els.slice(typeof start === "number" ? start : 0);
         const texts: string[] = [];
         const urls = new Set<string>();
+        const videoUrls = new Set<string>();
         let anyBusy = false;
         let hasAttachmentCard = false;
+        let hasVideoCard = false;
 
         const pushUrl = (u: string) => {
           if (!u || !/^(?:https?:|blob:)/i.test(u)) return;
-          if (/^blob:/i.test(u) || /muse\.ai\/files\//i.test(u) || /\.(?:png|jpe?g|webp|gif|mp4|webm|mov)(?:\?|$)/i.test(u)) {
-            urls.add(u);
-          }
+          if (/^blob:/i.test(u) || /muse\.ai\/files\//i.test(u) || /\.(?:png|jpe?g|webp|gif|mp4|webm|mov)(?:\?|$)/i.test(u)) urls.add(u);
         };
 
         for (const el of slice) {
           const text = ((el as HTMLElement).innerText || "").trim();
           if (text) texts.push(text);
-          if (
-            el.querySelector('[aria-busy="true"], [role="progressbar"]') !== null ||
-            el.getAttribute("aria-busy") === "true"
-          ) {
-            anyBusy = true;
-          }
-          if (el.querySelector('[data-testid^="hatch-chat-attachment-presentation-"]') !== null) {
-            hasAttachmentCard = true;
-          }
+          if (el.querySelector('[aria-busy="true"], [role="progressbar"]') !== null || el.getAttribute("aria-busy") === "true") anyBusy = true;
+          if (el.querySelector('[data-testid^="hatch-chat-attachment-presentation-"]') !== null) hasAttachmentCard = true;
+          if (el.querySelector('[data-testid="hatch-chat-attachment-presentation-video"], [data-hatch-video-wrapper="true"]') !== null) hasVideoCard = true;
           for (const node of el.querySelectorAll("video[src], video source[src]")) {
+            const videoEl = node.tagName === "VIDEO" ? node : node.closest("video");
+            if (node.getAttribute("data-hatch-media-owner") === "avatar-layer" || videoEl?.getAttribute("data-hatch-media-owner") === "avatar-layer") continue;
+            if (node.getAttribute("aria-hidden") === "true" || videoEl?.getAttribute("aria-hidden") === "true") continue;
             const media = node as HTMLVideoElement | HTMLSourceElement;
-            pushUrl(media.src || node.getAttribute("src") || "");
+            const src = media.src || node.getAttribute("src") || "";
+            pushUrl(src);
+            if (/^(?:https?:|blob:)/i.test(src)) videoUrls.add(src);
           }
           for (const node of el.querySelectorAll("a[href], img[src]")) {
             if (node.tagName === "IMG") {
               const img = node as HTMLImageElement;
               const videoCard = img.closest('[data-testid="hatch-chat-attachment-presentation-video"]');
-              if (videoCard && (img.getAttribute("aria-hidden") === "true" || videoCard.querySelector("video[src], video source[src]"))) {
-                continue;
-              }
+              if (videoCard && (img.getAttribute("aria-hidden") === "true" || videoCard.querySelector("video[src], video source[src]"))) continue;
               pushUrl(img.currentSrc || img.src || img.getAttribute("src") || "");
             } else {
               const anchor = node as HTMLAnchorElement;
               pushUrl(anchor.href || "");
+              if (/^https?:/i.test(anchor.href || "") && /\.(?:mp4|webm|mov)(?:\?|$)/i.test(anchor.href)) videoUrls.add(anchor.href);
             }
           }
         }
 
         return {
+          videoUrls: [...videoUrls],
           totalAssistantCount: els.length,
           count: slice.length,
           combinedText: texts.join("\n\n").trim(),
           mediaUrls: [...urls],
           anyBusy,
           hasAttachmentCard,
+          hasVideoCard,
           evalError: undefined as string | undefined,
         };
       }, beforeAssistantCount)
       .catch((error: unknown) => {
-        if (page.isClosed() || (error instanceof Error && /closed|target page/i.test(error.message))) {
-          throw error;
-        }
+        if (page.isClosed() || (error instanceof Error && /closed|target page/i.test(error.message))) throw error;
         return {
-          totalAssistantCount: -1,
-          count: 0,
-          combinedText: "",
-          mediaUrls: [] as string[],
-          anyBusy: false,
-          hasAttachmentCard: false,
+          videoUrls: [] as string[], totalAssistantCount: -1, count: 0, combinedText: "", mediaUrls: [] as string[],
+          anyBusy: false, hasAttachmentCard: false, hasVideoCard: false,
           evalError: error instanceof Error ? error.message : String(error),
         };
       });
@@ -561,49 +618,47 @@ export async function pollAssistantReply(
     if (options.onDebug && Date.now() - lastDebug >= 2_000) {
       lastDebug = Date.now();
       options.onDebug({
-        beforeAssistantCount,
-        stopCount,
-        totalAssistantCount: snapshot.totalAssistantCount,
-        sliceCount: snapshot.count,
-        textLen: snapshot.combinedText.length,
-        mediaCount: snapshot.mediaUrls.length,
-        anyBusy: snapshot.anyBusy,
-        hasAttachmentCard: snapshot.hasAttachmentCard,
-        ...(snapshot.evalError ? { evalError: snapshot.evalError } : {}),
-        idleMs: Date.now() - stableSince,
+        beforeAssistantCount, stopCount, totalAssistantCount: snapshot.totalAssistantCount, sliceCount: snapshot.count,
+        textLen: snapshot.combinedText.length, mediaCount: snapshot.mediaUrls.length, anyBusy: snapshot.anyBusy,
+        hasAttachmentCard: snapshot.hasAttachmentCard, hasVideoCard: snapshot.hasVideoCard,
+        ...(snapshot.evalError ? { evalError: snapshot.evalError } : {}), idleMs: Date.now() - stableSince,
       });
     }
 
+    // a clip is done only with a video in the reply: pictures (a keyframe, a preview still) never count as its result
+    const media = options.expectMedia === "video" ? snapshot.videoUrls : snapshot.mediaUrls;
     if (snapshot.count > 0) {
       if (snapshot.anyBusy) started = true;
       lastReply = snapshot.combinedText;
-      lastMediaUrls = snapshot.mediaUrls;
-      const signature = JSON.stringify({
-        t: snapshot.combinedText,
-        m: snapshot.mediaUrls,
-        b: snapshot.anyBusy,
-        c: snapshot.hasAttachmentCard,
-      });
+      lastMediaUrls = media;
+      const signature = JSON.stringify({ t: snapshot.combinedText, m: snapshot.mediaUrls, b: snapshot.anyBusy, c: snapshot.hasAttachmentCard, vc: snapshot.hasVideoCard });
       if (signature !== lastSignature) {
         lastSignature = signature;
         stableSince = Date.now();
       }
       const idle = Date.now() - stableSince;
       if (stopCount === 0 && !snapshot.anyBusy) {
+        if (options.expectMedia === "video" && snapshot.hasVideoCard && media.length === 0 && idle >= 1_000) {
+          const revealed = await revealLazyVideoUrlsInChat(page, beforeAssistantCount);
+          const threadUrl = await resolveCurrentThreadUrl(page, museOrigin);
+          if (revealed.length > 0) return { finished: true, reply: snapshot.combinedText, mediaUrls: revealed, needsApproval: false, threadUrl };
+          return { finished: true, reply: snapshot.combinedText, mediaUrls: [], pendingVideoCard: true, needsApproval: false, threadUrl };
+        }
+        const pendingCheck =
+          options.expectMedia === "video" && media.length === 0
+            ? classifyPendingClipReply(snapshot.combinedText, { hasVideoCard: snapshot.hasVideoCard, elapsedMs: idle })
+            : undefined;
+        if (pendingCheck?.terminalError) {
+          return { finished: true, reply: snapshot.combinedText, mediaUrls: [], needsApproval: false, threadUrl: await resolveCurrentThreadUrl(page, museOrigin), error: snapshot.combinedText };
+        }
         const ready = options.expectMedia
-          ? (snapshot.mediaUrls.length > 0 && idle >= 1_000) ||
-            (!snapshot.hasAttachmentCard && snapshot.combinedText.length > 0 && idle >= 6_000)
+          ? (media.length > 0 && idle >= 1_000) ||
+            (!snapshot.hasAttachmentCard && !snapshot.hasVideoCard && snapshot.combinedText.length > 0 && idle >= 6_000 && !pendingCheck?.isActivelyGenerating)
           : (snapshot.combinedText.length > 0 || snapshot.mediaUrls.length > 0)
             ? (started && idle >= Math.max(STREAM_QUIET_MS, 1_200)) || (!started && idle >= 2_500)
             : idle >= 6_000;
         if (ready) {
-          return {
-            finished: true,
-            reply: snapshot.combinedText,
-            mediaUrls: snapshot.mediaUrls,
-            needsApproval: false,
-            threadUrl: await resolveCurrentThreadUrl(page, museOrigin),
-          };
+          return { finished: true, reply: snapshot.combinedText, mediaUrls: media, needsApproval: false, threadUrl: await resolveCurrentThreadUrl(page, museOrigin) };
         }
       }
     }
@@ -620,7 +675,7 @@ export async function pollAssistantReply(
   return {
     finished: false,
     reply: lastReply,
-    mediaUrls: lastMediaUrls.length > 0 ? lastMediaUrls : await extractNewAssistantMedia(page, beforeAssistantCount),
+    mediaUrls: lastMediaUrls.length > 0 || options.expectMedia === "video" ? lastMediaUrls : await extractNewAssistantMedia(page, beforeAssistantCount),
     needsApproval: false,
     threadUrl: await resolveCurrentThreadUrl(page, museOrigin),
   };
@@ -638,6 +693,9 @@ async function extractNewAssistantMedia(page: Page, beforeAssistantCount: number
     };
     for (const el of slice) {
       for (const node of el.querySelectorAll("video[src], video source[src]")) {
+        const videoEl = node.tagName === "VIDEO" ? node : node.closest("video");
+        if (node.getAttribute("data-hatch-media-owner") === "avatar-layer" || videoEl?.getAttribute("data-hatch-media-owner") === "avatar-layer") continue;
+        if (node.getAttribute("aria-hidden") === "true" || videoEl?.getAttribute("aria-hidden") === "true") continue;
         const media = node as HTMLVideoElement | HTMLSourceElement;
         pushUrl(media.src || node.getAttribute("src") || "");
       }
@@ -663,7 +721,8 @@ export async function downloadMediaUrls(
   page: Page,
   urls: string[],
   outputDir: string,
-  options: { jobId: string; stem?: string; fallbackMediaType?: MediaType } ,
+  /** `direct` false: only the page fetches (it is on the clip's proxy); this process never fetches the file itself, which goes direct */
+  options: { jobId: string; stem?: string; fallbackMediaType?: MediaType; direct?: boolean },
 ): Promise<DownloadResult> {
   await mkdir(outputDir, { recursive: true });
   const savedPaths: string[] = [];
@@ -711,7 +770,7 @@ export async function downloadMediaUrls(
         }
       }
 
-      if (!buf && /^https?:/i.test(url)) {
+      if (!buf && options.direct !== false && /^https?:/i.test(url)) {
         const res = await fetch(url);
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
@@ -909,7 +968,7 @@ export async function resetMuseOnPage(
 ): Promise<ResetMusePageOutcome> {
   const targetAgentName = options.agentName?.trim() || "Muse";
   await navigateToMuse(page, museUrl);
-  await waitForHydratedChat(page);
+  await waitForHydratedChat(page, 20_000, museUrl);
   await dismissBlockingOverlays(page);
 
   let settingsTrigger = await findFirstVisible(
@@ -1081,7 +1140,7 @@ export async function resetMuseOnPage(
         : exactConfirmButtons;
 
   const failedResetResponses: Array<{ url: string; status: number }> = [];
-  const onResponse = (response: import("playwright").Response) => {
+  const onResponse = (response: import("playwright-core").Response) => {
     const req = response.request();
     const method = req.method().toUpperCase();
     const url = response.url();
@@ -1181,19 +1240,9 @@ export async function resetMuseOnPage(
     await page
       .goto(museUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS })
       .catch(() => undefined);
-    const hasTransientError = await page
-      .evaluate(() => {
-        const text = (document.body?.innerText || "").trim();
-        return (
-          text.length === 0 ||
-          /AsyncSocketException|Connection reset by peer|ERR_CONNECTION_RESET|502 Bad Gateway|503 Service Unavailable/i.test(
-            text.slice(0, 300),
-          )
-        );
-      })
-      .catch(() => true);
+    const { failed: hasTransientError } = await hasTransientPageFailure(page);
     if (!hasTransientError) {
-      const ready = await waitForHydratedChat(page, 15_000)
+      const ready = await waitForHydratedChat(page, 15_000, museUrl)
         .then(() => true)
         .catch(() => false);
       if (ready) break;

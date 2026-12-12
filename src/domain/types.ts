@@ -51,9 +51,17 @@ export interface AccountRecord {
   viewerId?: string;
   headlessAfterLogin?: boolean;
   cdpUrl?: string;
+  gpmProfile?: string;
   browserExecutablePath?: string;
   proxy?: string;
   videoProxy?: string;
+  /** when Muse last answered a clip on this account with "video generation isn't available … in your region" (ISO), see video-access.ts */
+  videoUnavailableAt?: string;
+  /**
+   * when Deti last reset this account's Muse agent by itself after Muse refused a clip sent through the video proxy (ISO): one reset
+   * per refusal episode — the episode ends when the account makes a clip again (muse-service.ts autoResetAfterRefusal)
+   */
+  videoAutoResetAt?: string;
 }
 
 export interface AccountsFile {
@@ -65,6 +73,7 @@ export interface AccountsFile {
 export interface AccountOptions {
   browserMode?: BrowserMode;
   cdpUrl?: string;
+  gpmProfile?: string;
   browserExecutablePath?: string;
   proxy?: string;
   videoProxy?: string;
@@ -123,6 +132,8 @@ export interface MuseJobRequest {
   download: boolean;
   fileName?: string;
   proxy?: string;
+  /** the caller's key for this request (Deti: its item): the same key again returns this job instead of making another */
+  clientRequestId?: string;
 }
 
 export interface MuseJob {
@@ -141,6 +152,7 @@ export interface MuseJob {
   outputDirectory: string;
   download: boolean;
   fileName?: string;
+  clientRequestId?: string;
   reply?: string;
   mediaUrls: string[];
   downloadedFiles: string[];
@@ -150,6 +162,16 @@ export interface MuseJob {
   updatedAt: string;
   errorCode?: string;
   error?: string;
+  /** a clip: the proxy (its cache key, never the URL) the page the prompt was sent from was on — the proof a refusal came through it */
+  sentViaProxy?: string;
+  /** a clip: when Muse first answered in words without the clip yet (ISO); the job keeps waiting for the clip */
+  clipPendingSince?: string;
+  /** a clip: Deti already reset the account's Muse agent once for this job after a refusal through the proxy */
+  autoReset?: boolean;
+  /** times its prompt was sent again on a new chat because no chat of Muse held it (it never reached Muse) */
+  resends?: number;
+  /** when its prompt was last sent again on a new chat (ISO) */
+  resentAt?: string;
 }
 
 export interface JobSummary {
@@ -211,8 +233,12 @@ export interface AccountSummaryItem {
   viewerId?: string;
   lastVerifiedAt?: string;
   browserMode: BrowserMode;
+  gpmProfile?: string;
   proxy?: string;
   videoProxy?: string;
+  /** false: Muse refused clips for this account's region lately (videoUnavailableAt); absent: not known to be refused */
+  videoAvailable?: boolean;
+  videoUnavailableAt?: string;
 }
 
 export interface AccountStatusReport {

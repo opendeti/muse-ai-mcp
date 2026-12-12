@@ -10,6 +10,7 @@ export type MuseErrorCode =
   | "chat_not_found"
   | "ui_changed"
   | "generation_failed"
+  | "access_unavailable"
   | "download_failed"
   | "browser_error"
   | "internal_error";
@@ -59,23 +60,28 @@ export class MuseError extends Error {
 }
 
 const QUOTA_FAILURE_PATTERN =
-  /rate limit|too many requests|quota exceeded|usage limit|limit reached|try again later|hết lượt|giới hạn/i;
+  /rate.?limit|too many requests|quota(?: exceeded| reached)?|usage.?limit|token.?limit|context.?limit|context.?length|max tokens|message.?limit|24[\s-]*hour.?limit|daily (?:video )?limit|hourly limit|video.?limit|limit (?:reached|exceeded)|(?:reached|hit) your limit|out of credits|no credits|credit limit|try again in|come back in|no take exists|try again later|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
 
 const BLOCKED_PROMPT_PATTERN =
-  /violates? (?:our )?(?:content |safety )?polic|safety (?:filter|policy|guidelines)|cannot assist|cannot generate|prohibited content|prompt injection|vi phạm chính sách|nội dung không phù hợp/i;
+  /violates? (?:our )?(?:content |safety )?polic|content policy|safety (?:filter|policy|guidelines)|moderation|inappropriate|not allowed|cannot fulfill|can['’]t fulfill|cannot assist|cannot generate|prohibited content|prompt injection|\b(?:vi pham chinh sach|noi dung khong phu hop)\b/i;
+
+function foldAscii(text: string): string {
+  return text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0111\u0110]/g, "d");
+}
 
 export function classifyMuseFailure(noticeText: string): MuseError {
-  if (QUOTA_FAILURE_PATTERN.test(noticeText)) {
+  const folded = foldAscii(noticeText);
+  if (QUOTA_FAILURE_PATTERN.test(noticeText) || QUOTA_FAILURE_PATTERN.test(folded)) {
     return new MuseError(
       "quota_exceeded",
-      "Muse AI reported a rate limit or usage quota limit.",
+      `Muse AI reported a usage or token limit: ${noticeText.trim().slice(0, 240)}`,
       {
         retryable: false,
-        suggestions: ["Wait until the Muse account quota resets before retrying."],
+        suggestions: ["Wait until the Muse account quota resets or fail over to another account."],
       },
     );
   }
-  if (BLOCKED_PROMPT_PATTERN.test(noticeText)) {
+  if (BLOCKED_PROMPT_PATTERN.test(noticeText) || BLOCKED_PROMPT_PATTERN.test(folded)) {
     return new MuseError(
       "blocked_prompt",
       "Muse AI refused or blocked the prompt due to safety or policy rules.",

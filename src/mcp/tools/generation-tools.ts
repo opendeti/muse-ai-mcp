@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { MAX_MCP_TOOL_CALL_SECONDS } from "../../config/constants.js";
+import { MuseError } from "../../domain/errors.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "../../domain/paths.js";
 import type { MuseService } from "../../muse/muse-service.js";
 import {
@@ -15,6 +16,9 @@ import {
   structuredOk,
   toJobStructuredOutput,
 } from "../schemas.js";
+
+/** The most files Muse takes on one message (attachmentFilesSchema): a clip's starting picture and its other references together. */
+const MUSE_MAX_ATTACHMENTS = 8;
 
 function resolveOutputDirectory(muse: MuseService, outputDir?: string): string {
   const chosen = outputDir?.trim();
@@ -36,6 +40,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
         referenceFiles: attachmentFilesSchema,
         outputDir: outputDirSchema,
         fileName: z.string().max(120).optional().describe("Optional safe filename stem."),
+        clientRequestId: z.string().max(80).optional().describe("Optional caller key: the same key again returns the job it already started."),
         chat: z.string().max(300).optional().describe("Optional existing chat thread to continue."),
         newThread: z.boolean().default(true).describe("Start a fresh thread by default for clean generation."),
         accountId: optionalAccountIdSchema,
@@ -67,6 +72,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             newThread: input.chat ? false : input.newThread,
             ...(input.chat ? { chatTarget: input.chat } : {}),
             ...(input.fileName ? { fileName: input.fileName } : {}),
+            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
           },
           {
             maxCallMs: MAX_MCP_TOOL_CALL_SECONDS * 1_000,
@@ -85,18 +91,22 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
     {
       title: "Generate Video with Muse AI",
       description:
-        "Start a Meta Muse video generation job (~10s clip, optional inputImage) and return jobId without blocking. Poll muse_job_status until done.",
+        "Start a Meta Muse video generation job (~10s clip, optional inputImage it starts from, optional referenceFiles such as casting pictures) and return jobId without blocking. Poll muse_job_status until done.",
       inputSchema: {
         prompt: z.string().min(3).max(20_000).describe("Detailed scene and motion prompt for Muse Video."),
         aspectRatio: aspectRatioSchema,
-        inputImage: z.string().optional().describe("Optional absolute path to a reference image."),
+        inputImage: z.string().optional().describe("Optional absolute path to the picture the clip starts from (attached first)."),
+        referenceFiles: attachmentFilesSchema.describe(
+          "Optional absolute paths of more reference pictures (casting, props, places), attached after inputImage; 8 files at most in all.",
+        ),
         outputDir: outputDirSchema,
         fileName: z.string().max(120).optional().describe("Optional safe filename stem."),
+        clientRequestId: z.string().max(80).optional().describe("Optional caller key: the same key again returns the job it already started."),
         chat: z.string().max(300).optional().describe("Optional existing chat thread to continue."),
         newThread: z.boolean().default(true).describe("Start a fresh thread by default for clean generation."),
         accountId: optionalAccountIdSchema,
         proxy: optionalProxySchema.describe(
-          "Optional proxy URL used ONLY while submitting the video prompt (polling and downloading the resulting MP4 stay direct). Falls back to the account's saved videoProxy.",
+          "Optional proxy URL for this clip: only the prompt is sent through it (the reply is read and the MP4 downloaded on the own route). Falls back to the account's saved videoProxy; with no proxy at all no clip is sent.",
         ),
       },
       outputSchema: jobOutputSchema,
@@ -109,7 +119,13 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
     },
     async (input, extra) => {
       try {
-        const refs = input.inputImage?.trim() ? assertExistingFiles([input.inputImage.trim()]) : [];
+        // the picture it starts from first, then the other references (each once); Muse takes 8 files on a message
+        const start = input.inputImage?.trim();
+        const asked = [...new Set([...(start ? [start] : []), ...input.referenceFiles.map((f) => f.trim()).filter(Boolean)])];
+        if (asked.length > MUSE_MAX_ATTACHMENTS) {
+          throw new MuseError("validation_error", `Muse AI takes ${MUSE_MAX_ATTACHMENTS} pictures on a clip; ${asked.length} were given.`);
+        }
+        const refs = asked.length ? assertExistingFiles(asked) : [];
         const outputDirectory = resolveOutputDirectory(muse, input.outputDir);
         const onProgress = createProgressReporter(extra);
 
@@ -125,6 +141,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             newThread: input.chat ? false : input.newThread,
             ...(input.chat ? { chatTarget: input.chat } : {}),
             ...(input.fileName ? { fileName: input.fileName } : {}),
+            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
             ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
           },
           {

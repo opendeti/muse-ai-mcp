@@ -6,6 +6,7 @@ import { resolveDefaultDataDir } from "../config/env.js";
 import { MuseError } from "../domain/errors.js";
 import { validateAccountId, validateJobId, validateLocalCdpUrl } from "../domain/paths.js";
 import { isExplicitNoProxy, parseProxyConfig } from "../domain/proxy.js";
+import { isVideoRegionRefusal, isVideoUnavailable } from "../domain/video-access.js";
 import type {
   AccountConnectionStatus,
   AccountOptions,
@@ -81,6 +82,7 @@ export class MuseStore {
       const file = await this.readNormalizedAccounts();
       const existing = file.accounts.find((account) => account.id === id);
       const cdpUrl = options.cdpUrl ? validateLocalCdpUrl(options.cdpUrl) : undefined;
+      const gpmProfile = options.gpmProfile?.trim() || undefined;
 
       if (existing) {
         let changed = false;
@@ -88,8 +90,16 @@ export class MuseStore {
           existing.label = label.trim();
           changed = true;
         }
-        if (options.browserMode && existing.browserMode !== options.browserMode) {
-          existing.browserMode = options.browserMode;
+        if (gpmProfile && existing.gpmProfile !== gpmProfile) {
+          existing.gpmProfile = gpmProfile;
+          changed = true;
+        }
+        const effectiveMode =
+          existing.gpmProfile || gpmProfile
+            ? "attach_cdp"
+            : options.browserMode;
+        if (effectiveMode && existing.browserMode !== effectiveMode) {
+          existing.browserMode = effectiveMode;
           changed = true;
         }
         if (cdpUrl && existing.cdpUrl !== cdpUrl) {
@@ -145,9 +155,10 @@ export class MuseStore {
         id,
         label: label?.trim() || id,
         createdAt: new Date().toISOString(),
-        browserMode: options.browserMode ?? "managed",
+        browserMode: gpmProfile ? "attach_cdp" : (options.browserMode ?? "managed"),
         connectionStatus: "unverified",
         ...(cdpUrl ? { cdpUrl } : {}),
+        ...(gpmProfile ? { gpmProfile } : {}),
         ...(options.browserExecutablePath ? { browserExecutablePath: options.browserExecutablePath } : {}),
         ...(normalizedProxy ? { proxy: normalizedProxy } : {}),
         ...(normalizedVideoProxy ? { videoProxy: normalizedVideoProxy } : {}),
@@ -180,7 +191,9 @@ export class MuseStore {
       if (details.lastLoginUrl) account.lastLoginUrl = details.lastLoginUrl;
       if (connectionStatus === "connected") {
         account.headlessAfterLogin = true;
-        if (details.makeDefault || !file.defaultAccountId) {
+        // the default changes only when it is missing or not connected: the one the owner picks stays
+        const current = file.accounts.find((item) => item.id === file.defaultAccountId);
+        if (!current || (details.makeDefault && current.connectionStatus !== "connected")) {
           file.defaultAccountId = account.id;
         }
       }
@@ -208,7 +221,11 @@ export class MuseStore {
 
   async requireConnectedAccount(accountId?: string): Promise<AccountRecord> {
     const account = await this.requireAccount(accountId);
-    if (account.connectionStatus !== "connected") {
+    const hasAttachedCdpReadyForLiveCheck =
+      account.connectionStatus === "unverified" &&
+      account.browserMode === "attach_cdp" &&
+      Boolean(account.cdpUrl?.trim());
+    if (account.connectionStatus !== "connected" && !hasAttachedCdpReadyForLiveCheck) {
       throw new MuseError(
         "needs_login",
         `Muse AI account '${account.id}' is not signed in (status: ${account.connectionStatus ?? "unverified"}).`,
@@ -223,16 +240,22 @@ export class MuseStore {
       accountId?: string;
       busyCounts?: ReadonlyMap<string, number>;
       preferLeastLoaded?: boolean;
+      /** the account makes a clip: one Muse refused clips for lately is never picked (video-access.ts) */
+      forVideo?: boolean;
     } = {},
   ): Promise<AccountRecord> {
     const raw = options.accountId?.trim();
     const isAuto = raw?.toLowerCase() === "auto";
     if (raw && !isAuto) {
-      return this.requireConnectedAccount(raw);
+      const named = await this.requireConnectedAccount(raw);
+      if (options.forVideo && isVideoUnavailable(named)) throw videoRefusedError([named]);
+      return named;
     }
 
     const file = await this.listAccounts();
-    const connected = file.accounts.filter((item) => item.connectionStatus === "connected");
+    const signedIn = file.accounts.filter((item) => item.connectionStatus === "connected");
+    const connected = options.forVideo ? signedIn.filter((item) => !isVideoUnavailable(item)) : signedIn;
+    if (options.forVideo && signedIn.length > 0 && connected.length === 0) throw videoRefusedError(signedIn);
     if (connected.length === 0) {
       if (file.accounts.length === 0) {
         throw new MuseError("needs_login", "No Muse AI account is connected yet.", [
@@ -368,6 +391,11 @@ export class MuseStore {
             delete account.videoProxy;
           }
         }
+        // another route for clips: Muse's last refusal no longer says anything about it
+        if (hasProxyUpdate || hasVideoProxyUpdate) {
+          delete account.videoUnavailableAt;
+          delete account.videoAutoResetAt;
+        }
       }
 
       await atomicWriteJson(this.accountsFile, file);
@@ -421,6 +449,7 @@ export class MuseStore {
       outputDirectory: request.outputDirectory,
       download: request.download,
       ...(request.fileName ? { fileName: request.fileName } : {}),
+      ...(request.clientRequestId ? { clientRequestId: request.clientRequestId } : {}),
       mediaUrls: [],
       downloadedFiles: [],
       createdAt: now,
@@ -433,7 +462,68 @@ export class MuseStore {
   async saveJob(job: MuseJob): Promise<MuseJob> {
     job.updatedAt = new Date().toISOString();
     await atomicWriteJson(this.jobFile(job.id), job);
+    await this.noteVideoOutcome(job).catch(() => undefined);
     return job;
+  }
+
+  /**
+   * Marks or clears an account's refusal for clips (video-access.ts). `null` clears it. Answers whether the record changed.
+   */
+  async setVideoUnavailable(accountId: string, at: string | null): Promise<boolean> {
+    return this.withAccountsLock(async () => {
+      const file = await this.readNormalizedAccounts();
+      const account = file.accounts.find((item) => item.id === accountId);
+      if (!account) return false;
+      if (at === null ? account.videoUnavailableAt === undefined : account.videoUnavailableAt === at) return false;
+      if (at === null) delete account.videoUnavailableAt;
+      else account.videoUnavailableAt = at;
+      await atomicWriteJson(this.accountsFile, file);
+      return true;
+    });
+  }
+
+  /**
+   * Notes (or clears, `null`) Deti's own reset of an account's Muse agent after a refusal through its video proxy: one per refusal
+   * episode. Answers whether the record changed.
+   */
+  async setVideoAutoReset(accountId: string, at: string | null): Promise<boolean> {
+    return this.withAccountsLock(async () => {
+      const file = await this.readNormalizedAccounts();
+      const account = file.accounts.find((item) => item.id === accountId);
+      if (!account) return false;
+      if (at === null ? account.videoAutoResetAt === undefined : account.videoAutoResetAt === at) return false;
+      if (at === null) delete account.videoAutoResetAt;
+      else account.videoAutoResetAt = at;
+      await atomicWriteJson(this.accountsFile, file);
+      return true;
+    });
+  }
+
+  /** A clip that ended: Muse's region refusal marks its account, a clip made clears the mark (and ends its refusal episode). */
+  private async noteVideoOutcome(job: MuseJob): Promise<void> {
+    if (job.kind !== "video") return;
+    if (job.status === "failed" && (isVideoRegionRefusal(job.reply) || isVideoRegionRefusal(job.error))) {
+      const file = await this.listAccounts();
+      const account = file.accounts.find((item) => item.id === job.accountId);
+      if (account && !isVideoUnavailable(account)) await this.setVideoUnavailable(job.accountId, job.updatedAt);
+    } else if (job.status === "completed" && (job.mediaUrls.length > 0 || job.downloadedFiles.length > 0)) {
+      const file = await this.listAccounts();
+      if (file.accounts.find((item) => item.id === job.accountId)?.videoUnavailableAt) await this.setVideoUnavailable(job.accountId, null);
+      if (file.accounts.find((item) => item.id === job.accountId)?.videoAutoResetAt) await this.setVideoAutoReset(job.accountId, null);
+    }
+  }
+
+  /** The latest job made for a caller's request key that did not fail; null when none. */
+  async jobForRequest(clientRequestId: string): Promise<MuseJob | null> {
+    const names = await readdir(this.jobsDir).catch(() => [] as string[]);
+    let found: MuseJob | null = null;
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const job = await readJsonFile<MuseJob | null>(path.join(this.jobsDir, name), null).catch(() => null);
+      if (!job || job.clientRequestId !== clientRequestId || job.status === "failed") continue;
+      if (!found || job.createdAt > found.createdAt) found = job;
+    }
+    return found;
   }
 
   async getJob(jobId: string): Promise<MuseJob> {
@@ -501,4 +591,20 @@ export class MuseStore {
       accounts,
     };
   }
+}
+
+/**
+ * Every account that could make the clip was refused by Muse for its region lately (each through its video proxy, after Deti's one
+ * automatic reset of its Muse agent): one plain reason, and the clip goes to another source.
+ */
+function videoRefusedError(accounts: readonly AccountRecord[]): MuseError {
+  const ids = accounts.map((item) => item.id).join(", ");
+  return new MuseError(
+    "access_unavailable",
+    `Muse AI answered that video generation isn't available in this account's region (${ids}); no Muse account can make a clip now. Muse accounts are bound to a region: each needs «Đặt lại Muse» (Reset Muse) through its video proxy.`,
+    [
+      "Muse binds the region to the account's Muse agent, not to the IP of each prompt: run muse_reset_muse with the account's video proxy (it wipes that account's Muse chats and memory) or set a different videoProxy.",
+      "Meanwhile make the clip with another video source (Google Flow).",
+    ],
+  );
 }

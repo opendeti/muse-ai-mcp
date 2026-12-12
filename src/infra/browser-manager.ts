@@ -1,9 +1,11 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import { connectCdp } from "./cdp.js";
 import {
   CDP_READY_TIMEOUT_MS,
   DEFAULT_MUSE_URL,
@@ -21,8 +23,30 @@ import type { AccountRecord, TransferredCookie } from "../domain/types.js";
 import { atomicWriteJson } from "./atomic-fs.js";
 import { findBrowserExecutable } from "./browser-detector.js";
 import { KeyedMutex, withFileLock } from "./file-lock.js";
+import {
+  assertExternalCdpUrl,
+  isExternalCdpAccount,
+  isExternalHandleReusable,
+  normalizeTransferredCookies,
+} from "./gpm-cdp-guard.js";
 import { noopLogger, type Logger } from "./logger.js";
 import type { MuseStore } from "./store.js";
+
+/** Resource types a proxied page never loads (proxy bandwidth is paid; sending a prompt needs none of them). */
+export const HEAVY_THROUGH_PROXY = new Set(["Image", "Media", "Font"]);
+/** A file a page fetches by script (a clip turned into a blob:, a picture) — never through the proxy either, whatever its type. */
+export const HEAVY_FILE_URL = /\.(?:mp4|m4v|mov|webm|m3u8|ts|jpe?g|png|webp|gif|avif|woff2?|ttf|otf)(?:[?#]|$)/i;
+
+/** Whether a proxied page's request is heavy: never loaded through the paid proxy (its file comes on the account's own route). */
+export function heavyThroughProxy(resourceType: string, method: string, url: string): boolean {
+  if (HEAVY_THROUGH_PROXY.has(resourceType)) return true;
+  if (method !== "GET") return false;
+  try {
+    return HEAVY_FILE_URL.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
 
 export type BrowserLaunchVisibility = "headless" | "background" | "normal";
 
@@ -33,6 +57,8 @@ interface AccountBrowserHandle {
   headless: boolean;
   visibility: BrowserLaunchVisibility;
   proxyKey: string;
+  cdpUrl?: string;
+  external?: boolean;
   close: () => Promise<void>;
 }
 
@@ -156,7 +182,7 @@ for ($i = 0; $i -lt 20; $i++) {
   Start-Sleep -Milliseconds 150
 }
 `;
-  await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+  await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], {
     timeout: 8_000,
     windowsHide: true,
   }).catch(() => undefined);
@@ -179,6 +205,8 @@ async function launchBrowserProcess(
         [
           "-NoProfile",
           "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
           "-Command",
           `$p = Start-Process -FilePath $env:DETI_MUSE_CHROME_EXE -ArgumentList $env:DETI_MUSE_CHROME_ARGS -WindowStyle ${windowStyle} -PassThru; $p.Id`,
         ],
@@ -203,7 +231,7 @@ async function launchBrowserProcess(
 
   const child = spawn(executablePath, args, {
     stdio: "ignore",
-    windowsHide: headless,
+    windowsHide: true,
     env: mergedEnv,
   });
   return {
@@ -262,7 +290,7 @@ async function killBrowserProcess(proc: LaunchedBrowserProcess): Promise<void> {
   const pid = proc.pid ?? proc.child?.pid;
   if (process.platform === "win32" && pid) {
     await new Promise<void>((resolve) => {
-      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 5_000 }, () => resolve());
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 5_000, windowsHide: true }, () => resolve());
     });
     return;
   }
@@ -321,8 +349,12 @@ async function revealVisibleWindow(browser: Browser, page: Page): Promise<void> 
   await page.bringToFront().catch(() => undefined);
 }
 
+export { normalizeTransferredCookies };
+
 export class BrowserManager {
   private readonly handles = new Map<string, AccountBrowserHandle>();
+  /** accounts with a clip in progress: the proxy their browser stays on until the clip ends (holdProxy) */
+  private readonly holds = new Map<string, { count: number; proxy: ParsedProxyConfig }>();
   private readonly mutex = new KeyedMutex();
   private readonly museUrl: string;
   private readonly headlessPolicy: HeadlessPolicy;
@@ -422,12 +454,65 @@ export class BrowserManager {
     return path.join(this.store.sessionsDir, `${validateAccountId(accountId)}.json`);
   }
 
+  private pendingCookiesFile(accountId: string): string {
+    return path.join(this.store.dataDir, "pending-cookies", `${validateAccountId(accountId)}.json`);
+  }
+
+  private hasPendingCookies(accountId: string): boolean {
+    try {
+      const st = statSync(this.pendingCookiesFile(accountId));
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
   private launchLockFile(accountId: string): string {
     return path.join(this.store.sessionsDir, `${validateAccountId(accountId)}.launch.lock`);
   }
 
   private operationLockFile(accountId: string): string {
     return path.join(this.store.sessionsDir, `${validateAccountId(accountId)}.operation.lock`);
+  }
+
+  /** The proxy (its cache key; "direct" = none) the account's open browser goes out through; undefined = no browser is open. */
+  proxyKeyOf(accountId: string): string | undefined {
+    const existing = this.handles.get(accountId);
+    return existing && existing.browser.isConnected() && !existing.page.isClosed() ? existing.proxyKey : undefined;
+  }
+
+  /**
+   * Keeps the account's browser on `proxy` while a clip is in progress on it: any other step of the account that names no proxy of its
+   * own (a chat, a session check, a picture) runs on that same proxied browser instead of relaunching it direct, so the clip's chat is
+   * never swapped out from under it. Returns the release.
+   */
+  holdProxy(accountId: string, proxy: ParsedProxyConfig): () => void {
+    const held = this.holds.get(accountId);
+    if (held && held.proxy.cacheKey === proxy.cacheKey) held.count += 1;
+    else this.holds.set(accountId, { count: (held?.count ?? 0) + 1, proxy });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const now = this.holds.get(accountId);
+      if (!now) return;
+      if (now.count <= 1) this.holds.delete(accountId);
+      else now.count -= 1;
+    };
+  }
+
+  /**
+   * The proxy a browser of the account is opened on for a step: the one the step names; else, while a clip is in progress on the
+   * account, the clip's (holdProxy: the step stays on the clip's proxied browser); else the account's own route.
+   */
+  effectiveProxyFor(account: AccountRecord, options: Pick<PageForOptions, "proxy"> = {}): ParsedProxyConfig | undefined {
+    const held = options.proxy === undefined ? this.holds.get(account.id)?.proxy : undefined;
+    return held ?? this.resolveProxyForAccount(account, options.proxy);
+  }
+
+  /** The proxy a clip in progress holds the account's browser on (holdProxy), if any. */
+  heldProxyOf(accountId: string): ParsedProxyConfig | undefined {
+    return this.holds.get(accountId)?.proxy;
   }
 
   getActivePage(accountId: string): Page | undefined {
@@ -438,14 +523,33 @@ export class BrowserManager {
     return undefined;
   }
 
+  invalidateExternalHandle(accountId: string): void {
+    const existing = this.handles.get(accountId);
+    if (existing?.external) this.handles.delete(accountId);
+  }
+
   async pageFor(accountId: string, options: PageForOptions = {}): Promise<Page> {
     const account = await this.store.requireAccount(accountId);
-    const effectiveProxy = this.resolveProxyForAccount(account, options.proxy);
+    const isExternal = isExternalCdpAccount(account);
+    const effectiveProxy = this.effectiveProxyFor(account, options);
     const desiredProxyKey = effectiveProxy?.cacheKey ?? "direct";
     const existing = this.handles.get(accountId);
     const wantsVisible = Boolean(options.forceVisible);
+
+    if (isExternal) {
+      if (isExternalHandleReusable(existing, account)) {
+        const imported = await this.applyPendingCookies(accountId, existing!.context);
+        if (imported > 0) await existing!.page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+        return existing!.page;
+      }
+      if (existing) this.handles.delete(accountId);
+      return await this.connectExternalCdp(account, desiredProxyKey);
+    }
+
     if (existing && existing.browser.isConnected() && !existing.page.isClosed()) {
       if ((!wantsVisible || !existing.headless) && existing.proxyKey === desiredProxyKey) {
+        const imported = await this.applyPendingCookies(accountId, existing.context);
+        if (imported > 0) await existing.page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
         return existing.page;
       }
       await this.closeProfileSessions(accountId);
@@ -461,9 +565,6 @@ export class BrowserManager {
     }
 
     try {
-      if (account.browserMode === "attach_cdp") {
-        return await this.connectExternalCdp(account, desiredProxyKey);
-      }
 
       const executablePath = account.browserExecutablePath ?? findBrowserExecutable(this.browserExecutable);
       if (!executablePath) {
@@ -487,6 +588,7 @@ export class BrowserManager {
           const endpoint = `http://127.0.0.1:${port}`;
           const headless = shouldLaunchHeadless(this.headlessPolicy, account, options.forceVisible);
           const visibility: BrowserLaunchVisibility = headless ? "headless" : options.visibility ?? "background";
+          const hasPending = this.hasPendingCookies(accountId);
           const acceptLanguageList = this.cdpAcceptLanguageList();
           const args = [
             `--remote-debugging-port=${port}`,
@@ -510,7 +612,7 @@ export class BrowserManager {
               : visibility === "background"
                 ? ["--new-window", "--start-minimized", "--window-position=100,60", "--window-size=1200,860"]
                 : ["--new-window", "--window-position=100,60", "--window-size=1200,860"]),
-            "about:blank",
+            hasPending ? "--app=about:blank" : "about:blank",
           ];
 
           this.logger.info("Launching managed browser", {
@@ -529,7 +631,7 @@ export class BrowserManager {
           let browser: Browser | undefined;
           try {
             await waitForCdp(endpoint, launched);
-            browser = await chromium.connectOverCDP(endpoint);
+            browser = await connectCdp(endpoint);
           } catch (error) {
             await killBrowserProcess(launched);
             throw error;
@@ -545,9 +647,13 @@ export class BrowserManager {
             await this.attachProxyAuth(context, effectiveProxy);
           }
           await this.attachRequestHeadersAndLocale(browser, context);
+          const imported = await this.applyPendingCookies(accountId, context);
 
           const page = await this.pickOrCreateMusePage(context);
           this.preparePage(page);
+          if (hasPending || imported > 0) {
+            await page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+          }
           if (visibility === "normal") {
             await revealVisibleWindow(browser, page);
           } else if (visibility === "background" && launched.pid) {
@@ -598,6 +704,76 @@ export class BrowserManager {
     }
   }
 
+  private normalizeTransferredCookies(cookies: ReadonlyArray<TransferredCookie | Record<string, unknown>>) {
+    return normalizeTransferredCookies(cookies);
+  }
+
+  private async addNormalizedCookiesToContext(
+    context: BrowserContext,
+    normalizedCookies: Array<Parameters<BrowserContext["addCookies"]>[0][number]>,
+  ): Promise<number> {
+    if (normalizedCookies.length === 0) return 0;
+    try {
+      await context.addCookies(normalizedCookies);
+      return normalizedCookies.length;
+    } catch {
+      let importedCount = 0;
+      for (const entry of normalizedCookies) {
+        try {
+          await context.addCookies([entry]);
+          importedCount += 1;
+        } catch {
+          // Skip incompatible browser-specific cookie entry.
+        }
+      }
+      return importedCount;
+    }
+  }
+
+  /**
+   * Consumes staged `<DETI_PLUGIN_DATA_DIR>/pending-cookies/<accountId>.json` written by
+   * `V2MediaStudioService.importProviderSession()`, injects valid cookies into `context`,
+   * and deletes the staging file safely. Never throws on missing or malformed staging files.
+   */
+  async applyPendingCookies(accountId: string, context: BrowserContext): Promise<number> {
+    const filePath = this.pendingCookiesFile(accountId);
+    let rawText: string;
+    try {
+      rawText = await readFile(filePath, "utf8");
+    } catch {
+      return 0;
+    }
+
+    let imported = 0;
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { cookies?: unknown }).cookies)
+          ? (parsed as { cookies: unknown[] }).cookies
+          : [];
+      const normalized = this.normalizeTransferredCookies(
+        rawList.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object")),
+      );
+      if (normalized.length > 0) {
+        imported = await this.addNormalizedCookiesToContext(context, normalized);
+        this.logger.info("Applied staged pending cookies", {
+          accountId,
+          received: rawList.length,
+          imported,
+        });
+      }
+    } catch (error) {
+      this.logger.warn("Ignored malformed pending-cookies staging file", {
+        accountId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      await unlink(filePath).catch(() => undefined);
+    }
+    return imported;
+  }
+
   async importCookies(
     accountId: string,
     cookies: TransferredCookie[],
@@ -610,43 +786,8 @@ export class BrowserManager {
     }
 
     await managed.context.clearCookies();
-    let importedCount = 0;
-    const normalizedCookies = cookies.map((cookie) => {
-      const secure = cookie.secure ?? true;
-      const sameSite: "Strict" | "Lax" | "None" =
-        cookie.sameSite === "strict"
-          ? "Strict"
-          : cookie.sameSite === "no_restriction" && secure
-            ? "None"
-            : "Lax";
-      const common = {
-        name: cookie.name,
-        value: cookie.value,
-        secure,
-        httpOnly: cookie.httpOnly ?? false,
-        sameSite,
-        ...(cookie.expirationDate && cookie.expirationDate > 0 ? { expires: cookie.expirationDate } : {}),
-      };
-      if (cookie.hostOnly || cookie.name.startsWith("__Host-")) {
-        const host = cookie.domain.replace(/^\./, "");
-        return { ...common, url: `https://${host}${cookie.path || "/"}` };
-      }
-      return { ...common, domain: cookie.domain, path: cookie.path || "/" };
-    });
-
-    try {
-      await managed.context.addCookies(normalizedCookies);
-      importedCount = normalizedCookies.length;
-    } catch {
-      for (const entry of normalizedCookies) {
-        try {
-          await managed.context.addCookies([entry]);
-          importedCount += 1;
-        } catch {
-          // Skip incompatible browser-specific cookie entry.
-        }
-      }
-    }
+    const normalizedCookies = this.normalizeTransferredCookies(cookies);
+    const importedCount = await this.addNormalizedCookiesToContext(managed.context, normalizedCookies);
     this.logger.info("Imported browser cookies", {
       accountId,
       received: cookies.length,
@@ -670,8 +811,11 @@ export class BrowserManager {
     const existing = this.handles.get(accountId);
     if (existing) {
       this.handles.delete(accountId);
+      if (existing.external) return;
       await existing.close().catch(() => undefined);
     }
+    const account = await this.store.requireAccount(accountId).catch(() => null);
+    if (account && isExternalCdpAccount(account)) return;
 
     let session: SharedBrowserSession | undefined;
     try {
@@ -684,7 +828,7 @@ export class BrowserManager {
       try {
         const probe = await fetch(`${session.endpoint}/json/version`, { signal: AbortSignal.timeout(1_000) });
         if (probe.ok) {
-          const browser = await chromium.connectOverCDP(session.endpoint);
+          const browser = await connectCdp(session.endpoint);
           await terminateManagedBrowser(
             browser,
             session.browserPid ? { pid: session.browserPid } : {},
@@ -710,25 +854,23 @@ export class BrowserManager {
   }
 
   private async connectExternalCdp(account: AccountRecord, proxyKey: string): Promise<Page> {
-    if (!account.cdpUrl) {
-      throw new MuseError("validation_error", `Account '${account.id}' uses attach_cdp but has no cdpUrl.`);
+    const cdpUrl = assertExternalCdpUrl(account);
+    let browser: Browser;
+    try {
+      browser = await connectCdp(cdpUrl);
+    } catch (error) {
+      throw new MuseError(
+        "browser_error",
+        `The browser this account is attached to does not answer at ${cdpUrl}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-    const browser = await chromium.connectOverCDP(account.cdpUrl);
     const context = browser.contexts()[0];
-    if (!context) {
-      throw new MuseError("browser_error", `No browser context was exposed at ${account.cdpUrl}.`);
-    }
+    if (!context) throw new MuseError("browser_error", `No browser context was exposed at ${cdpUrl}.`);
+    const imported = await this.applyPendingCookies(account.id, context);
     const page = await this.pickOrCreateMusePage(context);
     this.preparePage(page);
-    this.handles.set(account.id, {
-      browser,
-      context,
-      page,
-      headless: false,
-      visibility: "normal",
-      proxyKey,
-      close: async () => undefined,
-    });
+    if (imported > 0) await page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+    this.handles.set(account.id, { browser, context, page, headless: false, visibility: "normal", proxyKey, cdpUrl, external: true, close: async () => undefined });
     return page;
   }
 
@@ -753,15 +895,19 @@ export class BrowserManager {
     try {
       const probe = await fetch(`${session.endpoint}/json/version`, { signal: AbortSignal.timeout(1_000) });
       if (!probe.ok) return null;
-      const browser = await chromium.connectOverCDP(session.endpoint);
+      const browser = await connectCdp(session.endpoint);
       const context = browser.contexts()[0];
       if (!context) return null;
       if (effectiveProxy) {
         await this.attachProxyAuth(context, effectiveProxy);
       }
       await this.attachRequestHeadersAndLocale(browser, context);
+      const imported = await this.applyPendingCookies(accountId, context);
       const page = await this.pickOrCreateMusePage(context);
       this.preparePage(page);
+      if (imported > 0) {
+        await page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+      }
       this.handles.set(accountId, {
         browser,
         context,
@@ -778,8 +924,12 @@ export class BrowserManager {
     }
   }
 
+  /**
+   * Every page of a proxied browser: the proxy's credentials answered (CDP), and heavy resources — pictures, media, fonts — never
+   * loaded through it (proxy bandwidth is paid; the page only has to send a prompt). Files are downloaded on the account's own route.
+   */
   private async attachProxyAuth(context: BrowserContext, proxy: ParsedProxyConfig): Promise<void> {
-    if (proxy.username === undefined && proxy.password === undefined) return;
+    const withAuth = proxy.username !== undefined || proxy.password !== undefined;
     const username = proxy.username ?? "";
     const password = proxy.password ?? "";
     const attached = new WeakSet<Page>();
@@ -789,8 +939,12 @@ export class BrowserManager {
       attached.add(page);
       try {
         const cdp = await context.newCDPSession(page);
-        await cdp.send("Fetch.enable", { handleAuthRequests: true });
+        await cdp.send("Fetch.enable", { handleAuthRequests: withAuth });
         cdp.on("Fetch.requestPaused", (event) => {
+          if (heavyThroughProxy(String(event.resourceType), String(event.request?.method ?? "GET"), String(event.request?.url ?? ""))) {
+            void cdp.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
+            return;
+          }
           void cdp.send("Fetch.continueRequest", { requestId: event.requestId }).catch(() => undefined);
         });
         cdp.on("Fetch.authRequired", (event) => {

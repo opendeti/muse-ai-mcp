@@ -3,11 +3,13 @@ import { z } from "zod";
 import { validateAccountId } from "../../domain/paths.js";
 import type { MuseService } from "../../muse/muse-service.js";
 import {
+  accountAttachOutputSchema,
   accountIdSchema,
   accountListOutputSchema,
   accountLoginOutputSchema,
   accountLogoutOutputSchema,
   accountProxyOutputSchema,
+  accountQuotaOutputSchema,
   accountStatusOutputSchema,
   doctorOutputSchema,
   errorResult,
@@ -272,6 +274,70 @@ export function registerAccountTools(server: McpServer, muse: MuseService): void
     async ({ accountId }) => {
       try {
         const result = await muse.setDefaultAccount(accountId);
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_quota",
+    {
+      title: "Check Muse AI Account Quota",
+      description:
+        "Inspect live Muse AI account quota/credits via passive API responses, same-origin usage endpoints, and page/Settings DOM without resetting the session.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+      },
+      outputSchema: accountQuotaOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountId }) => {
+      try {
+        const result = await muse.checkAccountQuota(accountId);
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_attach",
+    {
+      title: "Attach a Signed-In Browser to Muse AI",
+      description:
+        "Attach a Muse AI account to a local Chrome/GPMLogin browser over its localhost CDP endpoint and verify Muse session unless syncOnly is true.",
+      inputSchema: {
+        accountId: optionalAccountIdSchema,
+        label: z.string().min(1).max(100).optional().describe("Optional display label for the account."),
+        cdpUrl: z.string().max(200).describe("The browser's local debugging address, http://127.0.0.1:<port>."),
+        gpmProfile: z.string().min(1).max(120).optional().describe("Optional GPMLogin profile ID bound to this account."),
+        syncOnly: z.boolean().optional().describe("When true, syncs the live CDP endpoint without running a separate navigation auth check."),
+      },
+      outputSchema: accountAttachOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountId, label, cdpUrl, gpmProfile, syncOnly }) => {
+      try {
+        const result = await muse.attachBrowser({
+          ...(accountId ? { accountId } : {}),
+          ...(label ? { label } : {}),
+          cdpUrl,
+          ...(gpmProfile ? { gpmProfile } : {}),
+          ...(syncOnly !== undefined ? { syncOnly } : {}),
+        });
         return structuredOk({ ...result });
       } catch (error) {
         return errorResult(error);

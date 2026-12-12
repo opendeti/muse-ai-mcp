@@ -267,6 +267,8 @@ export const accountSummaryItemSchema = z.object({
   browserMode: z.string(),
   proxy: z.string().optional(),
   videoProxy: z.string().optional(),
+  videoAvailable: z.boolean().optional(),
+  videoUnavailableAt: z.string().optional(),
 });
 
 export const accountStatusOutputSchema = z.object({
@@ -394,4 +396,26 @@ export const dumpDomOutputSchema = z.object({
   htmlPath: z.string(),
   screenshotPath: z.string().optional(),
   counts: z.record(z.string(), z.number()),
+});
+
+export const accountQuotaOutputSchema = z.object({
+  accountId: z.string(),
+  quota: z.object({
+    remaining: z.number().nullable(),
+    total: z.number().nullable(),
+    used: z.number().nullable(),
+    unit: z.string().nullable().optional(),
+    plan: z.string().nullable().optional(),
+    resetAt: z.string().nullable().optional(),
+    checkedAt: z.number(),
+    status: z.enum(["available", "low", "exhausted", "unlimited", "unknown", "auth_error", "check_failed"]),
+    source: z.enum(["api", "dom", "runtime_limit", "auth_check"]),
+    rawSummary: z.string().nullable().optional(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const accountAttachOutputSchema = z.object({
+  accountId: z.string(),
+  status: z.enum(["connected", "connecting"]),
 });

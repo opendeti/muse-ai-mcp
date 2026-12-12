@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 import { isMuseOriginUrl, PAGE_NAVIGATION_TIMEOUT_MS } from "../config/constants.js";
 import { MuseError } from "../domain/errors.js";
 import { MUSE_SELECTORS } from "./selectors.js";
@@ -50,6 +50,8 @@ export async function probeMuseAuth(page: Page, museUrl: string): Promise<MuseAu
           headers: { "content-type": "application/json" },
           body: "{}",
           credentials: "same-origin",
+          // a check that gets no answer (a proxy that hangs) ends: it never holds the account's browser for good
+          signal: AbortSignal.timeout(20_000),
         });
         const body = (await res.json().catch(() => null)) as { ok?: boolean; viewer_id?: string } | null;
         return {
@@ -87,8 +89,25 @@ export async function probeMuseAuth(page: Page, museUrl: string): Promise<MuseAu
   };
 }
 
+/** Muse answered the check (it is reachable): only then does `ok: false` mean signed out. */
+function answered(probe: MuseAuthProbe): boolean {
+  return probe.status > 0 && probe.status < 500;
+}
+
 export async function requireMuseSession(page: Page, museUrl: string): Promise<MuseAuthProbe> {
-  const probe = await probeMuseAuth(page, museUrl);
+  let probe = await probeMuseAuth(page, museUrl);
+  if (!probe.ok && !answered(probe)) {
+    // no answer (a timeout, a network or proxy failure, Muse's own 5xx): the page is loaded again and asked once more
+    await page.goto(museUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS }).catch(() => undefined);
+    probe = await probeMuseAuth(page, museUrl);
+  }
+  if (!probe.ok && !answered(probe)) {
+    // not a sign-out: Muse could not be reached — the step is tried again later, the account stays signed in
+    throw new MuseError(
+      "browser_error",
+      `Muse AI did not answer the session check in time (${probe.error ?? `HTTP ${probe.status}`}): a network timeout, not a sign-out — try again.`,
+    );
+  }
   if (!probe.ok) {
     throw new MuseError(
       "needs_login",
