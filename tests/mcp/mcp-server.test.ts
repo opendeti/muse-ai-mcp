@@ -48,6 +48,7 @@ test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti
       "muse_account_logout",
       "muse_account_proxy",
       "muse_account_quota",
+      "muse_account_quota_bulk",
       "muse_account_status",
       "muse_chat",
       "muse_doctor",
@@ -62,6 +63,7 @@ test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti
       "muse_new_chat",
       "muse_read_chat",
       "muse_reset_muse",
+      "muse_reset_muse_bulk",
       "muse_set_default_account",
     ]);
 

@@ -639,7 +639,7 @@ export async function pollAssistantReply(
       const idle = Date.now() - stableSince;
       if (stopCount === 0 && !snapshot.anyBusy) {
         if (options.expectMedia === "video" && snapshot.hasVideoCard && media.length === 0 && idle >= 1_000) {
-          const revealed = await revealLazyVideoUrlsInChat(page, beforeAssistantCount);
+          const revealed = await revealLazyVideoUrlsInChat(page, beforeAssistantCount, { keepLightboxOpen: true });
           const threadUrl = await resolveCurrentThreadUrl(page, museOrigin);
           if (revealed.length > 0) return { finished: true, reply: snapshot.combinedText, mediaUrls: revealed, needsApproval: false, threadUrl };
           return { finished: true, reply: snapshot.combinedText, mediaUrls: [], pendingVideoCard: true, needsApproval: false, threadUrl };
@@ -982,21 +982,21 @@ export async function resetMuseOnPage(
     );
     if (moreBtn) {
       await moreBtn.click({ timeout: 5_000 });
-      await sleep(600);
+      await sleep(250);
       settingsTrigger = await findFirstVisible(
         page,
         `${MUSE_SELECTORS.settingsButton}, [data-pel-click="settings_menu_open_click"]`,
       );
       if (!settingsTrigger) {
         await clickFirstMatchingControl(page, /^(?:cài đặt|settings)$/i);
-        await sleep(600);
+        await sleep(250);
       }
     }
   }
 
   if (settingsTrigger) {
     await settingsTrigger.click({ timeout: 5_000 });
-    await sleep(600);
+    await sleep(250);
   } else if (!(await findFirstVisible(page, MUSE_SELECTORS.dialog))) {
     const visibleControls = await collectVisibleDialogControls(page);
     throw new MuseError("ui_changed", "Could not find visible Muse AI Settings button on the page.", [
@@ -1017,13 +1017,13 @@ export async function resetMuseOnPage(
       openedSettingsItem = await clickFirstMatchingControl(page, /^(?:cài đặt|settings)$/i, 4_000, 1_500);
     }
     if (openedSettingsItem) {
-      await sleep(700);
-      openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 4_000);
+      await sleep(300);
+      openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 3_000);
     }
   }
 
   if (openedDataControls) {
-    await sleep(700);
+    await sleep(300);
   }
 
   const controlsFound = await collectVisibleDialogControls(page);
@@ -1204,7 +1204,7 @@ export async function resetMuseOnPage(
         dialogClosed = true;
         break;
       }
-      await sleep(400);
+      await sleep(200);
     }
 
     if (!dialogClosed) {
@@ -1230,28 +1230,24 @@ export async function resetMuseOnPage(
     page.off("response", onResponse);
   }
 
-  await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
-  await sleep(2_000);
-
   // Wait for the freshly reset Muse container to finish rebooting (past transient
   // AsyncSocketException errors) WHILE STILL on the active proxy/locale session so
   // the new Muse agent initializes under the target region before the browser closes.
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  // Avoid waiting on "networkidle" (the SPA keeps persistent background connections).
+  await sleep(600);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     await page
       .goto(museUrl, { waitUntil: "domcontentloaded", timeout: PAGE_NAVIGATION_TIMEOUT_MS })
       .catch(() => undefined);
     const { failed: hasTransientError } = await hasTransientPageFailure(page);
     if (!hasTransientError) {
-      const ready = await waitForHydratedChat(page, 15_000, museUrl)
+      const ready = await waitForHydratedChat(page, 12_000, museUrl)
         .then(() => true)
         .catch(() => false);
       if (ready) break;
     }
-    await sleep(3_500);
+    await sleep(1_800);
   }
-
-  await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
-  await sleep(1_000);
 
   return {
     reset: true,

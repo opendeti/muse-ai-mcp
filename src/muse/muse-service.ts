@@ -7,10 +7,11 @@ import { validateAccountId } from "../domain/paths.js";
 import { isExplicitNoProxy, maskProxyForDisplay, parseProxyConfig, type ParsedProxyConfig } from "../domain/proxy.js";
 import { isVideoRegionRefusal, isVideoUnavailable } from "../domain/video-access.js";
 import type {
-  AccountListResult, AccountLoginResult, AccountProxyResult, AccountRecord, AccountsFile,
+  AccountListResult, AccountLoginResult, AccountProxyResult, AccountQuotaBulkItem,
+  AccountQuotaBulkResult, AccountRecord, AccountsFile,
   AccountStatusReport, AccountSummaryItem, DoctorReport, MediaProbe, MuseChatSummary,
-  MuseJob, MuseJobRequest, MuseMessageItem, ResetMuseResult, SetDefaultAccountResult,
-  TransferredBrowserSession,
+  MuseJob, MuseJobRequest, MuseMessageItem, ResetMuseBulkItem, ResetMuseBulkResult,
+  ResetMuseResult, SetDefaultAccountResult, TransferredBrowserSession,
 } from "../domain/types.js";
 import { findBrowserExecutable } from "../infra/browser-detector.js";
 import type { BrowserManager } from "../infra/browser-manager.js";
@@ -23,7 +24,7 @@ import { PACKAGE_VERSION, SERVER_NAME } from "../version.js";
 import { probeMuseAuth, requireMuseSession } from "./access-detector.js";
 import { runMuseAccountQuotaCheck, runMuseAttachBrowser, verifyAndSyncMuseSession } from "./quota-checker.js";
 import { runSubmitWithComposerRecovery } from "./composer-wait.js";
-import { evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
+import { closeMediaLightboxIfOpen, evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
 import {
   buildFailureFromErrorText,
   downloadMediaUrls,
@@ -655,6 +656,171 @@ export class MuseService {
     return runMuseAccountQuotaCheck(this.store, this.browsers, this.museUrl, accountId);
   }
 
+  async resetMuseBulk(options: {
+    accountIds?: string[];
+    proxy?: string;
+    agentName?: string;
+    dryRun?: boolean;
+    concurrency?: number;
+  } = {}): Promise<ResetMuseBulkResult> {
+    const file = await this.store.listAccounts();
+    const requested = (options.accountIds ?? []).map((id) => id.trim()).filter(Boolean);
+    const targetIds =
+      requested.length > 0
+        ? Array.from(new Set(requested.map((id) => validateAccountId(id))))
+        : file.accounts
+            .filter((item) => item.connectionStatus === "connected")
+            .map((item) => item.id);
+    if (targetIds.length === 0) {
+      return {
+        total: 0,
+        reset: 0,
+        failed: 0,
+        results: [],
+        message: "No connected Muse AI accounts to reset.",
+      };
+    }
+    const dryRun = Boolean(options.dryRun);
+    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? 6)), 10, targetIds.length);
+    const results: ResetMuseBulkItem[] = new Array(targetIds.length);
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= targetIds.length) return;
+        const accountId = targetIds[idx]!;
+        try {
+          const outcome = await this.resetMuse({
+            accountId,
+            ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
+            ...(options.agentName !== undefined ? { agentName: options.agentName } : {}),
+            dryRun,
+          });
+          results[idx] = {
+            accountId,
+            ok: true,
+            reset: outcome.reset,
+            dryRun: outcome.dryRun,
+            agentName: outcome.agentName,
+            ...(outcome.proxyUsed ? { proxyUsed: outcome.proxyUsed } : {}),
+            message: outcome.message,
+          };
+        } catch (error) {
+          results[idx] = {
+            accountId,
+            ok: false,
+            reset: false,
+            dryRun,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const resetCount = results.filter((item) => item.ok && (dryRun || item.reset)).length;
+    const failedCount = results.filter((item) => !item.ok).length;
+    return {
+      total: targetIds.length,
+      reset: resetCount,
+      failed: failedCount,
+      results,
+      message: dryRun
+        ? `Dry-run checked ${resetCount}/${targetIds.length} Muse AI account(s) (${failedCount} failed).`
+        : `Reset ${resetCount}/${targetIds.length} Muse AI account(s) (${failedCount} failed).`,
+    };
+  }
+
+  async checkAccountsQuotaBulk(options: {
+    accountIds?: string[];
+    concurrency?: number;
+  } = {}): Promise<AccountQuotaBulkResult> {
+    const file = await this.store.listAccounts();
+    const requested = (options.accountIds ?? []).map((id) => id.trim()).filter(Boolean);
+    const targetIds =
+      requested.length > 0
+        ? Array.from(new Set(requested.map((id) => validateAccountId(id))))
+        : file.accounts
+            .filter(
+              (item) =>
+                item.connectionStatus === "connected" ||
+                (item.browserMode === "attach_cdp" && Boolean(item.cdpUrl?.trim())),
+            )
+            .map((item) => item.id);
+    if (targetIds.length === 0) {
+      return {
+        checked: 0,
+        available: 0,
+        low: 0,
+        exhausted: 0,
+        authError: 0,
+        failed: 0,
+        results: [],
+        message: "No connected Muse AI accounts to check quota.",
+      };
+    }
+    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? 6)), 10, targetIds.length);
+    const results: AccountQuotaBulkItem[] = new Array(targetIds.length);
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= targetIds.length) return;
+        const accountId = targetIds[idx]!;
+        try {
+          const outcome = await this.checkAccountQuota(accountId);
+          const q = outcome.quota;
+          results[idx] = {
+            accountId,
+            ok: q.status !== "check_failed",
+            status: q.status,
+            remaining: q.remaining,
+            total: q.total,
+            used: q.used,
+            ...(q.unit !== undefined ? { unit: q.unit } : {}),
+            ...(q.plan !== undefined ? { plan: q.plan } : {}),
+            ...(q.resetAt !== undefined ? { resetAt: q.resetAt } : {}),
+            checkedAt: q.checkedAt,
+            source: q.source,
+            ...(q.rawSummary !== undefined ? { rawSummary: q.rawSummary } : {}),
+            ...(q.error !== undefined ? { error: q.error } : {}),
+          };
+        } catch (error) {
+          results[idx] = {
+            accountId,
+            ok: false,
+            status: "check_failed",
+            remaining: null,
+            total: null,
+            used: null,
+            checkedAt: Date.now(),
+            source: "auth_check",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const available = results.filter((r) => r.status === "available" || r.status === "unlimited").length;
+    const low = results.filter((r) => r.status === "low").length;
+    const exhausted = results.filter((r) => r.status === "exhausted").length;
+    const authError = results.filter((r) => r.status === "auth_error").length;
+    const failed = results.filter((r) => !r.ok || r.status === "check_failed").length;
+    return {
+      checked: results.length,
+      available,
+      low,
+      exhausted,
+      authError,
+      failed,
+      results,
+      message: `Checked quota for ${results.length} Muse AI account(s): ${available} available, ${low} low, ${exhausted} exhausted, ${authError} auth_error, ${failed} failed.`,
+    };
+  }
+
   attachBrowser(o: { accountId?: string; label?: string; cdpUrl: string; gpmProfile?: string; syncOnly?: boolean }) {
     return runMuseAttachBrowser(this.store, this.browsers, this.museUrl, o);
   }
@@ -1022,7 +1188,7 @@ export class MuseService {
     const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
     if (!mine?.found) return { page, urls: [] };
     const lazyUrls = typeof (page as { locator?: unknown }).locator === "function"
-      ? await revealLazyVideoUrlsInChat(page, mine.assistantsBefore).catch(() => [] as string[]) : [];
+      ? await revealLazyVideoUrlsInChat(page, mine.assistantsBefore, { keepLightboxOpen: true }).catch(() => [] as string[]) : [];
     if (lazyUrls.length > 0) return { page, urls: lazyUrls };
     const again = await this.driver.pollAssistantReply(page, mine.assistantsBefore, OWN_ROUTE_READ_MS, undefined, { expectMedia: "video", museUrl: this.museUrl });
     return { page, urls: again.finished && !again.error ? again.mediaUrls : [], ...(again.error ? { error: again.error } : {}) };
@@ -1411,10 +1577,20 @@ export class MuseService {
     }
 
     if (outcome.mediaUrls.length > 0) {
-      const own = job.download && clip && clipProxy ? await this.ownRouteReply(job) : { page, urls: outcome.mediaUrls };
-      if (own.error) return this.failJob(job, buildFailureFromErrorText(own.error));
-      if (own.urls.length === 0) return this.keepClipWaiting(job);
-      return this.completeWithUrls(job, own.page, own.urls);
+      // A blob: URL is already loaded in Chromium's local RAM (zero proxy bandwidth): download it right here
+      // before closing any lightbox or switching browser routes so React cannot revokeObjectURL prematurely.
+      const hasInMemoryBlob = outcome.mediaUrls.some((u) => /^blob:/i.test(u));
+      if (hasInMemoryBlob || !job.download || !clip || !clipProxy) {
+        const directResult = await this.completeWithUrls(job, page, outcome.mediaUrls);
+        if (directResult === "done") return "done";
+      }
+      if (job.download && clip && clipProxy) {
+        const own = await this.ownRouteReply(job);
+        if (own.error) return this.failJob(job, buildFailureFromErrorText(own.error));
+        if (own.urls.length === 0) return this.keepClipWaiting(job);
+        return this.completeWithUrls(job, own.page, own.urls);
+      }
+      return this.keepClipWaiting(job);
     }
 
     return this.completeWithUrls(job, page, []);
@@ -1442,9 +1618,14 @@ export class MuseService {
     if (job.download && urls.length > 0) {
       job.status = "downloading"; job.progress = 90;
       await this.store.saveJob(job);
-      const dl = await this.driver.downloadMediaUrls(page, urls, job.outputDirectory, {
-        jobId: job.id, ...(job.fileName ? { stem: job.fileName } : {}), fallbackMediaType: clip ? "video" : "image",
-      });
+      let dl: Awaited<ReturnType<MuseDriver["downloadMediaUrls"]>>;
+      try {
+        dl = await this.driver.downloadMediaUrls(page, urls, job.outputDirectory, {
+          jobId: job.id, ...(job.fileName ? { stem: job.fileName } : {}), fallbackMediaType: clip ? "video" : "image",
+        });
+      } finally {
+        if (clip) await closeMediaLightboxIfOpen(page).catch(() => undefined);
+      }
       job.downloadedFiles = dl.savedPaths;
       job.mediaProbe = dl.probes;
       if (clip) {

@@ -125,6 +125,21 @@ async function pollVideos(scope: Locator, timeoutMs: number): Promise<string[]> 
   }
 }
 
+/** Closes any open Muse AI media lightbox modal after video download completes. */
+export async function closeMediaLightboxIfOpen(page: Page): Promise<void> {
+  if (typeof (page as { locator?: unknown }).locator !== "function") return;
+  const lightbox = page.locator(MUSE_SELECTORS.mediaLightbox).first();
+  const visible = (await lightbox.count().catch(() => 0)) > 0 && (await lightbox.isVisible().catch(() => false));
+  if (!visible) return;
+  const closeBtn = lightbox.locator('button[aria-label*="Close" i], button:has-text("Close")').first();
+  if ((await closeBtn.count().catch(() => 0)) > 0 && (await closeBtn.isVisible().catch(() => false))) {
+    await closeBtn.click({ timeout: 2_000 }).catch(() => undefined);
+  } else {
+    await page.keyboard?.press?.("Escape").catch(() => undefined);
+  }
+  await lightbox.waitFor({ state: "hidden", timeout: 1_500 }).catch(() => undefined);
+}
+
 /**
  * Triggers Muse AI lazy-mounted video cards via hover first and lightbox fallback second,
  * strictly excluding avatar-layer background videos.
@@ -132,10 +147,10 @@ async function pollVideos(scope: Locator, timeoutMs: number): Promise<string[]> 
 export async function revealLazyVideoUrlsInChat(
   page: Page,
   beforeAssistantCount = 0,
-  options: { hoverTimeoutMs?: number; lightboxTimeoutMs?: number } = {},
+  options: { hoverTimeoutMs?: number; lightboxTimeoutMs?: number; keepLightboxOpen?: boolean } = {},
 ): Promise<string[]> {
-  const hoverMs = options.hoverTimeoutMs ?? 3_000;
-  const lightboxMs = options.lightboxTimeoutMs ?? 3_500;
+  const hoverMs = options.hoverTimeoutMs ?? 5_000;
+  const lightboxMs = options.lightboxTimeoutMs ?? 5_000;
   const assistants = page.locator(MUSE_SELECTORS.assistantMessage);
   const total = await assistants.count().catch(() => 0);
   const revealed = new Set<string>();
@@ -164,13 +179,12 @@ export async function revealLazyVideoUrlsInChat(
       const fromLightbox = await pollVideos(lightbox, lightboxMs);
       for (const url of fromLightbox) revealed.add(url);
 
-      const closeBtn = lightbox.locator('button[aria-label*="Close" i], button:has-text("Close")').first();
-      if ((await closeBtn.count().catch(() => 0)) > 0 && (await closeBtn.isVisible().catch(() => false))) {
-        await closeBtn.click({ timeout: 2_000 }).catch(() => undefined);
+      // Keep the lightbox mounted while the caller downloads blob: URLs so React does not revokeObjectURL prematurely.
+      if (!options.keepLightboxOpen || fromLightbox.length === 0) {
+        await closeMediaLightboxIfOpen(page);
       } else {
-        await page.keyboard?.press?.("Escape").catch(() => undefined);
+        break;
       }
-      await lightbox.waitFor({ state: "hidden", timeout: 1_500 }).catch(() => undefined);
     }
   }
   return [...revealed];

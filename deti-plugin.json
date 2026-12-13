@@ -1,7 +1,7 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
@@ -63,6 +63,10 @@
     "status": "muse_job_status",
     "download": "muse_download_job",
     "accounts": "muse_list_accounts",
+    "quota": "muse_account_quota",
+    "quotaBulk": "muse_account_quota_bulk",
+    "reset": "muse_reset_muse",
+    "resetBulk": "muse_reset_muse_bulk",
     "args": {
       "keyframe": "inputImage",
       "references": "referenceFiles",
@@ -70,7 +74,9 @@
     },
     "parallel": {
       "image": 4,
-      "video": 2
+      "video": 2,
+      "quotaBulk": 6,
+      "resetBulk": 6
     }
   },
   "skill": "SKILL.md",

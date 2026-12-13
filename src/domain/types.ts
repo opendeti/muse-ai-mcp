@@ -303,3 +303,49 @@ export interface ResetMuseResult {
   controlsFound?: string[];
   message: string;
 }
+
+export interface ResetMuseBulkItem {
+  accountId: string;
+  ok: boolean;
+  reset: boolean;
+  dryRun: boolean;
+  agentName?: string;
+  proxyUsed?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface ResetMuseBulkResult {
+  total: number;
+  reset: number;
+  failed: number;
+  results: ResetMuseBulkItem[];
+  message: string;
+}
+
+export interface AccountQuotaBulkItem {
+  accountId: string;
+  ok: boolean;
+  status: "available" | "low" | "exhausted" | "unlimited" | "unknown" | "auth_error" | "check_failed";
+  remaining: number | null;
+  total: number | null;
+  used: number | null;
+  unit?: string | null;
+  plan?: string | null;
+  resetAt?: string | null;
+  checkedAt: number;
+  source: "api" | "dom" | "runtime_limit" | "auth_check";
+  rawSummary?: string | null;
+  error?: string | null;
+}
+
+export interface AccountQuotaBulkResult {
+  checked: number;
+  available: number;
+  low: number;
+  exhausted: number;
+  authError: number;
+  failed: number;
+  results: AccountQuotaBulkItem[];
+  message: string;
+}

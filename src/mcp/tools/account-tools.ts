@@ -9,12 +9,14 @@ import {
   accountLoginOutputSchema,
   accountLogoutOutputSchema,
   accountProxyOutputSchema,
+  accountQuotaBulkOutputSchema,
   accountQuotaOutputSchema,
   accountStatusOutputSchema,
   doctorOutputSchema,
   errorResult,
   optionalAccountIdSchema,
   optionalProxySchema,
+  resetMuseBulkOutputSchema,
   resetMuseOutputSchema,
   setDefaultAccountOutputSchema,
   structuredOk,
@@ -337,6 +339,74 @@ export function registerAccountTools(server: McpServer, muse: MuseService): void
           cdpUrl,
           ...(gpmProfile ? { gpmProfile } : {}),
           ...(syncOnly !== undefined ? { syncOnly } : {}),
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_reset_muse_bulk",
+    {
+      title: "Bulk Reset Muse AI Accounts",
+      description:
+        "Reset multiple connected Muse AI accounts in parallel (default 6 concurrent workers) via Settings -> Data Controls -> Reset Muse.",
+      inputSchema: {
+        accountIds: z.array(accountIdSchema).optional().describe("Optional list of account IDs to reset; omits to reset all connected accounts."),
+        proxy: optionalProxySchema,
+        agentName: z.string().min(1).max(100).default("Muse").describe("Muse agent name typed into the confirmation dialog."),
+        dryRun: z.boolean().default(false).describe("When true, verifies the Reset Muse dialog without resetting."),
+        concurrency: z.number().int().min(1).max(10).default(6).describe("Max parallel browser workers (1-10, default 6)."),
+      },
+      outputSchema: resetMuseBulkOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountIds, proxy, agentName, dryRun, concurrency }) => {
+      try {
+        const result = await muse.resetMuseBulk({
+          ...(accountIds ? { accountIds } : {}),
+          ...(proxy !== undefined ? { proxy } : {}),
+          agentName,
+          dryRun,
+          concurrency,
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_account_quota_bulk",
+    {
+      title: "Bulk Check Muse AI Accounts Quota",
+      description:
+        "Check live quota/credits across multiple Muse AI accounts in parallel (default 6 concurrent workers).",
+      inputSchema: {
+        accountIds: z.array(accountIdSchema).optional().describe("Optional list of account IDs to check; omits to check all connected accounts."),
+        concurrency: z.number().int().min(1).max(10).default(6).describe("Max parallel browser workers (1-10, default 6)."),
+      },
+      outputSchema: accountQuotaBulkOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ accountIds, concurrency }) => {
+      try {
+        const result = await muse.checkAccountsQuotaBulk({
+          ...(accountIds ? { accountIds } : {}),
+          concurrency,
         });
         return structuredOk({ ...result });
       } catch (error) {

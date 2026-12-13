@@ -341,6 +341,52 @@ export const resetMuseOutputSchema = z.object({
   message: z.string(),
 });
 
+export const resetMuseBulkOutputSchema = z.object({
+  total: z.number().int().nonnegative(),
+  reset: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  results: z.array(
+    z.object({
+      accountId: z.string(),
+      ok: z.boolean(),
+      reset: z.boolean(),
+      dryRun: z.boolean(),
+      agentName: z.string().optional(),
+      proxyUsed: z.string().optional(),
+      message: z.string().optional(),
+      error: z.string().optional(),
+    }),
+  ),
+  message: z.string(),
+});
+
+export const accountQuotaBulkOutputSchema = z.object({
+  checked: z.number().int().nonnegative(),
+  available: z.number().int().nonnegative(),
+  low: z.number().int().nonnegative(),
+  exhausted: z.number().int().nonnegative(),
+  authError: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  results: z.array(
+    z.object({
+      accountId: z.string(),
+      ok: z.boolean(),
+      status: z.enum(["available", "low", "exhausted", "unlimited", "unknown", "auth_error", "check_failed"]),
+      remaining: z.number().nullable(),
+      total: z.number().nullable(),
+      used: z.number().nullable(),
+      unit: z.string().nullable().optional(),
+      plan: z.string().nullable().optional(),
+      resetAt: z.string().nullable().optional(),
+      checkedAt: z.number(),
+      source: z.enum(["api", "dom", "runtime_limit", "auth_check"]),
+      rawSummary: z.string().nullable().optional(),
+      error: z.string().nullable().optional(),
+    }),
+  ),
+  message: z.string(),
+});
+
 export const listChatsOutputSchema = z.object({
   count: z.number().int().nonnegative(),
   threadUrl: z.string(),
