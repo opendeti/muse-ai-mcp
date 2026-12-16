@@ -22,6 +22,8 @@ import { isExplicitNoProxy, parseProxyConfig, type ParsedProxyConfig } from "../
 import type { AccountRecord, TransferredCookie } from "../domain/types.js";
 import { atomicWriteJson } from "./atomic-fs.js";
 import { findBrowserExecutable } from "./browser-detector.js";
+import { BrowserPoolController } from "./browser-pool.js";
+import { resolveConcurrencyLimits, type ConcurrencyLimits } from "./concurrency-queue.js";
 import { KeyedMutex, withFileLock } from "./file-lock.js";
 import {
   assertExternalCdpUrl,
@@ -82,6 +84,7 @@ export interface BrowserManagerOptions {
   acceptLanguage?: string;
   timezone?: string;
   logger?: Logger;
+  concurrencyOverrides?: Partial<ConcurrencyLimits>;
 }
 
 export interface PageForOptions {
@@ -366,6 +369,7 @@ export class BrowserManager {
   private readonly acceptLanguage: string;
   private readonly timezone: string;
   private readonly logger: Logger;
+  private readonly pool: BrowserPoolController;
 
   constructor(
     private readonly store: MuseStore,
@@ -381,6 +385,44 @@ export class BrowserManager {
     this.acceptLanguage = options.acceptLanguage?.trim() || `${this.locale},en;q=0.9`;
     this.timezone = options.timezone?.trim() || "America/New_York";
     this.logger = (options.logger ?? noopLogger).child("browser");
+    const concurrencyOverrides = options.concurrencyOverrides;
+    this.pool = new BrowserPoolController({
+      getLimits: () =>
+        resolveConcurrencyLimits({
+          providerId: "muse-ai",
+          dataDir: this.store.dataDir,
+          ...(concurrencyOverrides ? { overrides: concurrencyOverrides } : {}),
+        }),
+      listManagedAccountIds: () => {
+        const ids: string[] = [];
+        for (const [id, handle] of this.handles.entries()) {
+          if (!handle.external && handle.browser.isConnected() && !handle.page.isClosed()) {
+            ids.push(id);
+          }
+        }
+        return ids;
+      },
+      isManagedEvictable: (id) => {
+        const handle = this.handles.get(id);
+        return Boolean(
+          handle &&
+            !handle.external &&
+            handle.headless &&
+            !this.holds.has(id) &&
+            handle.browser.isConnected() &&
+            !handle.page.isClosed(),
+        );
+      },
+      closeManagedAccount: async (id) => {
+        this.logger.info("Closing idle managed browser", { accountId: id });
+        await this.closeProfileSessions(id);
+      },
+    });
+  }
+
+  /** Marks an account's browser as actively used by a job so idle eviction skips it until released. */
+  beginAccountUse(accountId: string): () => void {
+    return this.pool.beginUse(accountId);
   }
 
   resolveProxyForAccount(
@@ -550,6 +592,7 @@ export class BrowserManager {
       if ((!wantsVisible || !existing.headless) && existing.proxyKey === desiredProxyKey) {
         const imported = await this.applyPendingCookies(accountId, existing.context);
         if (imported > 0) await existing.page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+        this.pool.touch(accountId);
         return existing.page;
       }
       await this.closeProfileSessions(accountId);
@@ -588,103 +631,109 @@ export class BrowserManager {
           const endpoint = `http://127.0.0.1:${port}`;
           const headless = shouldLaunchHeadless(this.headlessPolicy, account, options.forceVisible);
           const visibility: BrowserLaunchVisibility = headless ? "headless" : options.visibility ?? "background";
-          const hasPending = this.hasPendingCookies(accountId);
-          const acceptLanguageList = this.cdpAcceptLanguageList();
-          const args = [
-            `--remote-debugging-port=${port}`,
-            `--user-data-dir=${this.store.profileDir(accountId)}`,
-            "--profile-directory=Default",
-            "--no-first-run",
-            "--no-default-browser-check",
-            `--lang=${this.locale}`,
-            `--accept-lang=${acceptLanguageList}`,
-            "--disable-blink-features=AutomationControlled",
-            "--disable-features=Translate,OptimizationGuideModelDownloading",
-            ...(effectiveProxy
-              ? [
-                  `--proxy-server=${effectiveProxy.server}`,
-                  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                ]
-              : []),
-            ...(effectiveProxy?.bypass ? [`--proxy-bypass-list=${effectiveProxy.bypass}`] : []),
-            ...(headless
-              ? ["--headless=new"]
-              : visibility === "background"
-                ? ["--new-window", "--start-minimized", "--window-position=100,60", "--window-size=1200,860"]
-                : ["--new-window", "--window-position=100,60", "--window-size=1200,860"]),
-            hasPending ? "--app=about:blank" : "about:blank",
-          ];
-
-          this.logger.info("Launching managed browser", {
-            accountId,
-            port,
-            headless,
-            visibility,
-            locale: this.locale,
-            timezone: this.timezone,
-            ...(effectiveProxy ? { proxy: effectiveProxy.maskedUrl } : {}),
-          });
-          const launched = await launchBrowserProcess(executablePath, args, visibility, {
-            TZ: this.timezone,
-          });
-
-          let browser: Browser | undefined;
+          const releaseLaunchSlot = headless ? await this.pool.acquireLaunchSlot(accountId) : () => undefined;
           try {
-            await waitForCdp(endpoint, launched);
-            browser = await connectCdp(endpoint);
-          } catch (error) {
-            await killBrowserProcess(launched);
-            throw error;
-          }
+            const hasPending = this.hasPendingCookies(accountId);
+            const acceptLanguageList = this.cdpAcceptLanguageList();
+            const args = [
+              `--remote-debugging-port=${port}`,
+              `--user-data-dir=${this.store.profileDir(accountId)}`,
+              "--profile-directory=Default",
+              "--no-first-run",
+              "--no-default-browser-check",
+              `--lang=${this.locale}`,
+              `--accept-lang=${acceptLanguageList}`,
+              "--disable-blink-features=AutomationControlled",
+              "--disable-features=Translate,OptimizationGuideModelDownloading",
+              ...(effectiveProxy
+                ? [
+                    `--proxy-server=${effectiveProxy.server}`,
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                  ]
+                : []),
+              ...(effectiveProxy?.bypass ? [`--proxy-bypass-list=${effectiveProxy.bypass}`] : []),
+              ...(headless
+                ? ["--headless=new"]
+                : visibility === "background"
+                  ? ["--new-window", "--start-minimized", "--window-position=100,60", "--window-size=1200,860"]
+                  : ["--new-window", "--window-position=100,60", "--window-size=1200,860"]),
+              hasPending ? "--app=about:blank" : "about:blank",
+            ];
 
-          const context = browser.contexts()[0];
-          if (!context) {
-            await terminateManagedBrowser(browser, launched);
-            throw new MuseError("browser_error", "Managed Chromium started without a usable browser context.");
-          }
+            this.logger.info("Launching managed browser", {
+              accountId,
+              port,
+              headless,
+              visibility,
+              locale: this.locale,
+              timezone: this.timezone,
+              ...(effectiveProxy ? { proxy: effectiveProxy.maskedUrl } : {}),
+            });
+            const launched = await launchBrowserProcess(executablePath, args, visibility, {
+              TZ: this.timezone,
+            });
 
-          if (effectiveProxy) {
-            await this.attachProxyAuth(context, effectiveProxy);
-          }
-          await this.attachRequestHeadersAndLocale(browser, context);
-          const imported = await this.applyPendingCookies(accountId, context);
+            let browser: Browser | undefined;
+            try {
+              await waitForCdp(endpoint, launched);
+              browser = await connectCdp(endpoint);
+            } catch (error) {
+              await killBrowserProcess(launched);
+              throw error;
+            }
 
-          const page = await this.pickOrCreateMusePage(context);
-          this.preparePage(page);
-          if (hasPending || imported > 0) {
-            await page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
-          }
-          if (visibility === "normal") {
-            await revealVisibleWindow(browser, page);
-          } else if (visibility === "background" && launched.pid) {
-            void flashWindowsTaskbarByPid(launched.pid);
-          }
-
-          const session: SharedBrowserSession = {
-            endpoint,
-            ownerPid: process.pid,
-            ...(launched.pid !== undefined ? { browserPid: launched.pid } : {}),
-            headless,
-            proxyKey: desiredProxyKey,
-            createdAt: new Date().toISOString(),
-          };
-          await atomicWriteJson(this.sessionFile(accountId), session);
-
-          this.handles.set(accountId, {
-            browser,
-            context,
-            page,
-            headless,
-            visibility,
-            proxyKey: desiredProxyKey,
-            close: async () => {
-              this.logger.info("Closing managed browser", { accountId, port });
+            const context = browser.contexts()[0];
+            if (!context) {
               await terminateManagedBrowser(browser, launched);
-              await unlink(this.sessionFile(accountId)).catch(() => undefined);
-            },
-          });
+              throw new MuseError("browser_error", "Managed Chromium started without a usable browser context.");
+            }
 
-          return page;
+            if (effectiveProxy) {
+              await this.attachProxyAuth(context, effectiveProxy);
+            }
+            await this.attachRequestHeadersAndLocale(browser, context);
+            const imported = await this.applyPendingCookies(accountId, context);
+
+            const page = await this.pickOrCreateMusePage(context);
+            this.preparePage(page);
+            if (hasPending || imported > 0) {
+              await page.goto(this.museUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => undefined);
+            }
+            if (visibility === "normal") {
+              await revealVisibleWindow(browser, page);
+            } else if (visibility === "background" && launched.pid) {
+              void flashWindowsTaskbarByPid(launched.pid);
+            }
+
+            const session: SharedBrowserSession = {
+              endpoint,
+              ownerPid: process.pid,
+              ...(launched.pid !== undefined ? { browserPid: launched.pid } : {}),
+              headless,
+              proxyKey: desiredProxyKey,
+              createdAt: new Date().toISOString(),
+            };
+            await atomicWriteJson(this.sessionFile(accountId), session);
+
+            this.handles.set(accountId, {
+              browser,
+              context,
+              page,
+              headless,
+              visibility,
+              proxyKey: desiredProxyKey,
+              close: async () => {
+                this.logger.info("Closing managed browser", { accountId, port });
+                await terminateManagedBrowser(browser, launched);
+                await unlink(this.sessionFile(accountId)).catch(() => undefined);
+              },
+            });
+            this.pool.touch(accountId);
+
+            return page;
+          } finally {
+            releaseLaunchSlot();
+          }
         },
         `launch:${accountId}`,
       );
@@ -797,25 +846,36 @@ export class BrowserManager {
   }
 
   async runExclusive<T>(accountId: string, operation: () => Promise<T>): Promise<T> {
-    return this.mutex.run(accountId, () =>
-      withFileLock(
-        this.operationLockFile(accountId),
-        OPERATION_LOCK_TIMEOUT_MS,
-        operation,
-        `account:${accountId}`,
-      ),
-    );
+    const endUse = this.pool.beginUse(accountId);
+    try {
+      return await this.mutex.run(accountId, () =>
+        withFileLock(
+          this.operationLockFile(accountId),
+          OPERATION_LOCK_TIMEOUT_MS,
+          operation,
+          `account:${accountId}`,
+        ),
+      );
+    } finally {
+      endUse();
+    }
   }
 
   async closeProfileSessions(accountId: string): Promise<void> {
     const existing = this.handles.get(accountId);
     if (existing) {
       this.handles.delete(accountId);
-      if (existing.external) return;
+      if (existing.external) {
+        this.pool.onClosed(accountId);
+        return;
+      }
       await existing.close().catch(() => undefined);
     }
     const account = await this.store.requireAccount(accountId).catch(() => null);
-    if (account && isExternalCdpAccount(account)) return;
+    if (account && isExternalCdpAccount(account)) {
+      this.pool.onClosed(accountId);
+      return;
+    }
 
     let session: SharedBrowserSession | undefined;
     try {
@@ -845,9 +905,11 @@ export class BrowserManager {
     }
 
     await unlink(this.sessionFile(accountId)).catch(() => undefined);
+    this.pool.onClosed(accountId);
   }
 
   async closeAll(): Promise<void> {
+    this.pool.dispose();
     const entries = [...this.handles.values()];
     this.handles.clear();
     await Promise.allSettled(entries.map((entry) => entry.close()));
@@ -917,6 +979,7 @@ export class BrowserManager {
         proxyKey: desiredProxyKey,
         close: async () => undefined,
       });
+      this.pool.touch(accountId);
       this.logger.debug("Attached to shared browser session", { accountId, endpoint: session.endpoint });
       return page;
     } catch {

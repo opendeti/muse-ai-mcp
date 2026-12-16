@@ -15,6 +15,12 @@ import type {
 } from "../domain/types.js";
 import { findBrowserExecutable } from "../infra/browser-detector.js";
 import type { BrowserManager } from "../infra/browser-manager.js";
+import {
+  resolveConcurrencyLimits,
+  RollingJobQueue,
+  type ConcurrencyLimits,
+  type QueuedSlotTicket,
+} from "../infra/concurrency-queue.js";
 import type { CookieBridge } from "../infra/cookie-bridge.js";
 import { KeyedMutex } from "../infra/file-lock.js";
 import { noopLogger, type Logger } from "../infra/logger.js";
@@ -68,6 +74,8 @@ export interface MuseServiceOptions {
   driver?: Partial<MuseDriver>;
   /** tests: how a clip Muse answered in words is waited for (CLIP_WAIT otherwise) */
   clipWait?: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
+  /** tests: override rolling concurrency limits instead of reading live media/prefs.json */
+  concurrencyOverrides?: Partial<ConcurrencyLimits>;
 }
 
 interface ActiveRunState {
@@ -87,11 +95,14 @@ export class MuseService {
   private readonly browserExecutable: string | undefined;
   private readonly logger: Logger;
   private readonly activeRuns = new Map<string, ActiveRunState>();
+  private readonly trackedJobs = new Map<string, Promise<void>>();
   private readonly pendingLogins = new Map<string, Promise<void>>();
   private readonly activeOperations = new Map<string, number>();
   private readonly dispatchMutex = new KeyedMutex();
   private readonly driver: MuseDriver;
   private readonly clipWait: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
+  private readonly concurrencyOverrides: Partial<ConcurrencyLimits> | undefined;
+  private readonly jobQueue: RollingJobQueue;
   /** clips in progress, by job id: the release of the proxy each holds its account's browser on */
   private readonly clipHolds = new Map<string, () => void>();
 
@@ -107,9 +118,21 @@ export class MuseService {
     this.logger = (options.logger ?? noopLogger).child("service");
     this.driver = { ...LIVE_DRIVER, ...options.driver };
     this.clipWait = options.clipWait ?? CLIP_WAIT;
+    this.concurrencyOverrides = options.concurrencyOverrides;
+    this.jobQueue = new RollingJobQueue(() => this.getConcurrencyLimits());
+  }
+
+  getConcurrencyLimits(): ConcurrencyLimits {
+    return resolveConcurrencyLimits({
+      providerId: "muse-ai",
+      dataDir: this.store.dataDir,
+      ...(this.concurrencyOverrides ? { overrides: this.concurrencyOverrides } : {}),
+    });
   }
 
   dispose(): void {
+    this.jobQueue.dispose();
+    this.trackedJobs.clear();
     for (const release of this.clipHolds.values()) release();
     this.clipHolds.clear();
     this.activeRuns.clear();
@@ -681,7 +704,8 @@ export class MuseService {
       };
     }
     const dryRun = Boolean(options.dryRun);
-    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? 6)), 10, targetIds.length);
+    const defaultBulkConcurrency = this.getConcurrencyLimits().maxBrowsers;
+    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? defaultBulkConcurrency)), 10, targetIds.length);
     const results: ResetMuseBulkItem[] = new Array(targetIds.length);
     let cursor = 0;
 
@@ -760,7 +784,8 @@ export class MuseService {
         message: "No connected Muse AI accounts to check quota.",
       };
     }
-    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? 6)), 10, targetIds.length);
+    const defaultBulkConcurrency = this.getConcurrencyLimits().maxBrowsers;
+    const workerCount = Math.min(Math.max(1, Math.floor(options.concurrency ?? defaultBulkConcurrency)), 10, targetIds.length);
     const results: AccountQuotaBulkItem[] = new Array(targetIds.length);
     let cursor = 0;
 
@@ -889,6 +914,154 @@ export class MuseService {
     );
   }
 
+  private async selectAccountForQueuedJob(request: MuseJobRequest, preferLeastLoaded: boolean): Promise<AccountRecord> {
+    const raw = request.accountId?.trim();
+    const isExplicit = Boolean(raw && raw.toLowerCase() !== "auto");
+    const forVideo = request.kind === "video";
+    if (isExplicit) {
+      return this.store.selectConnectedAccount({
+        accountId: raw!,
+        preferLeastLoaded: false,
+        ...(forVideo ? { forVideo: true } : {}),
+      });
+    }
+
+    const combinedLoads = new Map<string, number>(this.activeOperations);
+    for (const [id, count] of this.jobQueue.accountLoadMap().entries()) {
+      combinedLoads.set(id, Math.max(combinedLoads.get(id) ?? 0, count));
+    }
+    const limits = this.getConcurrencyLimits();
+    if (preferLeastLoaded && combinedLoads.size >= limits.maxBrowsers) {
+      const file = await this.store.listAccounts();
+      const warmCandidates = file.accounts.filter(
+        (item) =>
+          combinedLoads.has(item.id) &&
+          item.connectionStatus === "connected" &&
+          (!forVideo || !isVideoUnavailable(item)),
+      );
+      if (warmCandidates.length >= limits.maxBrowsers) {
+        warmCandidates.sort((a, b) => {
+          const diff = (combinedLoads.get(a.id) ?? 0) - (combinedLoads.get(b.id) ?? 0);
+          return diff !== 0 ? diff : a.id.localeCompare(b.id);
+        });
+        return warmCandidates[0]!;
+      }
+    }
+
+    return this.store.selectConnectedAccount({
+      ...(request.accountId !== undefined ? { accountId: request.accountId } : {}),
+      busyCounts: combinedLoads,
+      preferLeastLoaded,
+      ...(forVideo ? { forVideo: true } : {}),
+    });
+  }
+
+  private async runQueuedJobLifecycle(
+    job: MuseJob,
+    request: MuseJobRequest,
+    account: AccountRecord,
+    slot: QueuedSlotTicket,
+    onProgress: ProgressReporter | undefined,
+    onSubmitError: (error: unknown) => void,
+  ): Promise<void> {
+    let reservedAccount = false;
+    let endBrowserUse: (() => void) | undefined;
+    try {
+      const granted = await slot.ready;
+      if (!granted) return;
+
+      this.activeOperations.set(account.id, (this.activeOperations.get(account.id) ?? 0) + 1);
+      reservedAccount = true;
+      endBrowserUse = this.browsers.beginAccountUse?.(account.id);
+
+      // a clip uses the account's video proxy when configured, or runs directly on the account's own route
+      const clipProxy = request.kind === "video" ? this.clipProxyOf(account, request.proxy) : undefined;
+      job.status = "submitting";
+      job.progress = 15;
+      await this.store.saveJob(job);
+
+      const effectivePrompt = formatMusePrompt(request);
+      // a picture: its own route (an explicit proxy only for the prompt, then the account's own route for the reply)
+      const submitProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account, request.proxy);
+      const pollProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account);
+      const splitSubmitProxy = !clipProxy && Boolean(submitProxy && submitProxy.cacheKey !== pollProxy?.cacheKey);
+      // the clip keeps the account's browser on its proxy until it ends: no other step of the account swaps it out meanwhile
+      if (clipProxy) this.holdClip(job, clipProxy);
+
+      let submitOutcome: Awaited<ReturnType<typeof submitPrompt>>;
+      try {
+        submitOutcome = await this.browsers.runExclusive(account.id, async () => {
+          const generation = request.kind === "image" || request.kind === "video";
+          const useNewThread = generation ? true : request.newThread;
+          const canCloseSession = clipProxy ? ![...this.activeRuns.values()].some((r) => r.accountId === account.id) : !this.browsers.heldProxyOf?.(account.id);
+          const freshUrl = useNewThread ? `${this.museUrl.replace(/\/+$/, "")}/thread/new` : this.museUrl;
+          const proxyOpt = submitProxy ? { proxy: submitProxy.normalizedUrl } : request.proxy !== undefined ? { proxy: request.proxy } : {};
+          const openPage = async () => {
+            if (clipProxy) {
+              const p = await this.clipSessionPage(account.id, clipProxy);
+              job.sentViaProxy = clipProxy.cacheKey;
+              return p;
+            }
+            const p = await this.browsers.pageFor(account.id, proxyOpt);
+            await verifyAndSyncMuseSession(this.store, account, p, this.museUrl, this.driver.requireMuseSession);
+            return p;
+          };
+          try {
+            return await runSubmitWithComposerRecovery({
+              canCloseSession,
+              freshUrl,
+              openPage,
+              closeSession: () => this.browsers.closeProfileSessions(account.id),
+              onRetry: (error) => this.logger.warn("Refreshing hung Muse session for single retry", { jobId: job.id, accountId: account.id, error: error instanceof Error ? error.message : String(error) }),
+              submit: (page) => this.driver.submitPrompt(page, this.museUrl, effectivePrompt, { ...(useNewThread !== undefined ? { newThread: useNewThread } : {}), ...(!generation && request.chatTarget ? { chatTarget: request.chatTarget } : {}), ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}), ...(generation ? { waitForThreadIdMs: 20_000 } : splitSubmitProxy ? { waitForThreadIdMs: 18_000 } : {}) }),
+            });
+          } finally {
+            if (splitSubmitProxy) await this.browsers.closeProfileSessions(account.id);
+          }
+        });
+      } catch (error) {
+        // the prompt was not sent: the job ends here with why (the caller sends it again), never left "submitting" to be followed
+        job.status = "failed";
+        job.progress = 0;
+        job.errorCode = error instanceof MuseError ? error.code : "browser_error";
+        job.error = error instanceof Error ? error.message : String(error);
+        await this.store.saveJob(job).catch(() => undefined);
+        onSubmitError(error);
+        return;
+      }
+
+      // the clip stays on its proxy until Muse has made it (Muse checks the region while it makes the clip, not when the prompt
+      // arrives: 4 Dec, every clip read on the own route after a proxied send was refused); only its file comes on the own route
+      job.status = "running";
+      job.progress = 30;
+      job.threadUrl = submitOutcome.threadUrl;
+      await this.store.saveJob(job);
+
+      const bgPromise = this.monitorJobInBackground(
+        job.id,
+        account.id,
+        submitOutcome.beforeAssistantCount,
+        onProgress,
+        false,
+        splitSubmitProxy,
+        clipProxy,
+      );
+      this.activeRuns.set(job.id, {
+        beforeAssistantCount: submitOutcome.beforeAssistantCount,
+        accountId: account.id,
+        promise: bgPromise,
+      });
+      await bgPromise;
+    } finally {
+      this.activeRuns.delete(job.id);
+      this.trackedJobs.delete(job.id);
+      if (reservedAccount) this.releaseAccount(account.id);
+      this.settleClip(await this.store.getJob(job.id).catch(() => ({ id: job.id, status: "failed" }) as MuseJob));
+      endBrowserUse?.();
+      slot.release();
+    }
+  }
+
   async submitJob(
     request: MuseJobRequest,
     options: { maxCallMs?: number; onProgress?: ProgressReporter } = {},
@@ -902,102 +1075,44 @@ export class MuseService {
       request.kind === "image" ||
       request.kind === "video" ||
       Boolean(request.newThread && !request.chatTarget);
-    const account = await this.reserveAccount({
-      ...(request.accountId ? { accountId: request.accountId } : {}),
-      preferLeastLoaded,
-      ...(request.kind === "video" ? { forVideo: true } : {}),
+
+    const { account, job, slot } = await this.dispatchMutex.run("reserve", async () => {
+      const selected = await this.selectAccountForQueuedJob(request, preferLeastLoaded);
+      const created = await this.store.createJob({ ...request, accountId: selected.id });
+      const ticket = this.jobQueue.acquire(created.id, request.kind, selected.id);
+      return { account: selected, job: created, slot: ticket };
     });
-    let handedOffToBackground = false;
-    let jobId: string | undefined;
 
-    try {
-      // a clip uses the account's video proxy when configured, or runs directly on the account's own route
-      const clipProxy = request.kind === "video" ? this.clipProxyOf(account, request.proxy) : undefined;
-      const job = await this.store.createJob({ ...request, accountId: account.id });
-      jobId = job.id;
-      const waitMs = Math.min(options.maxCallMs ?? this.initialWaitSeconds * 1_000, MAX_MCP_TOOL_CALL_SECONDS * 1_000);
+    const submitErrorState: { hasError: boolean; error: unknown } = { hasError: false, error: undefined };
+    const lifecyclePromise = this.runQueuedJobLifecycle(
+      job,
+      request,
+      account,
+      slot,
+      options.onProgress,
+      (error) => {
+        submitErrorState.hasError = true;
+        submitErrorState.error = error;
+      },
+    );
+    this.trackedJobs.set(job.id, lifecyclePromise);
 
-      job.status = "submitting";
-      job.progress = 15;
-      await this.store.saveJob(job);
-
-      const effectivePrompt = formatMusePrompt(request);
-      // a picture: its own route (an explicit proxy only for the prompt, then the account's own route for the reply)
-      const submitProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account, request.proxy);
-      const pollProxy = clipProxy ?? this.browsers.resolveProxyForAccount(account);
-      const splitSubmitProxy = !clipProxy && Boolean(submitProxy && submitProxy.cacheKey !== pollProxy?.cacheKey);
-      // the clip keeps the account's browser on its proxy until it ends: no other step of the account swaps it out meanwhile
-      if (clipProxy) this.holdClip(job, clipProxy);
-
-      const submitOutcome = await this.browsers.runExclusive(account.id, async () => {
-        const generation = request.kind === "image" || request.kind === "video";
-        const useNewThread = generation ? true : request.newThread;
-        const canCloseSession = clipProxy ? ![...this.activeRuns.values()].some((r) => r.accountId === account.id) : !this.browsers.heldProxyOf?.(account.id);
-        const freshUrl = useNewThread ? `${this.museUrl.replace(/\/+$/, "")}/thread/new` : this.museUrl;
-        const proxyOpt = submitProxy ? { proxy: submitProxy.normalizedUrl } : request.proxy !== undefined ? { proxy: request.proxy } : {};
-        const openPage = async () => {
-          if (clipProxy) {
-            const p = await this.clipSessionPage(account.id, clipProxy);
-            job.sentViaProxy = clipProxy.cacheKey;
-            return p;
-          }
-          const p = await this.browsers.pageFor(account.id, proxyOpt);
-          await verifyAndSyncMuseSession(this.store, account, p, this.museUrl, this.driver.requireMuseSession);
-          return p;
-        };
-        try {
-          return await runSubmitWithComposerRecovery({
-            canCloseSession,
-            freshUrl,
-            openPage,
-            closeSession: () => this.browsers.closeProfileSessions(account.id),
-            onRetry: (error) => this.logger.warn("Refreshing hung Muse session for single retry", { jobId: job.id, accountId: account.id, error: error instanceof Error ? error.message : String(error) }),
-            submit: (page) => this.driver.submitPrompt(page, this.museUrl, effectivePrompt, { ...(useNewThread !== undefined ? { newThread: useNewThread } : {}), ...(!generation && request.chatTarget ? { chatTarget: request.chatTarget } : {}), ...(request.referenceFiles.length > 0 ? { attachmentPaths: request.referenceFiles } : {}), ...(generation ? { waitForThreadIdMs: 20_000 } : splitSubmitProxy ? { waitForThreadIdMs: 18_000 } : {}) }),
-          });
-        } finally {
-          if (splitSubmitProxy) await this.browsers.closeProfileSessions(account.id);
-        }
-      }).catch(async (error: unknown) => {
-        // the prompt was not sent: the job ends here with why (the caller sends it again), never left "submitting" to be followed
-        job.status = "failed";
-        job.progress = 0;
-        job.errorCode = error instanceof MuseError ? error.code : "browser_error";
-        job.error = error instanceof Error ? error.message : String(error);
-        await this.store.saveJob(job).catch(() => undefined);
-        throw error;
-      });
-
-      // the clip stays on its proxy until Muse has made it (Muse checks the region while it makes the clip, not when the prompt
-      // arrives: 4 Dec, every clip read on the own route after a proxied send was refused); only its file comes on the own route
-      job.status = "running";
-      job.progress = 30;
-      job.threadUrl = submitOutcome.threadUrl;
-      await this.store.saveJob(job);
-
-      const bgPromise = this.monitorJobInBackground(
-        job.id,
-        account.id,
-        submitOutcome.beforeAssistantCount,
-        options.onProgress,
-        true,
-        splitSubmitProxy,
-        clipProxy,
-      );
-      handedOffToBackground = true;
-      this.activeRuns.set(job.id, {
-        beforeAssistantCount: submitOutcome.beforeAssistantCount,
-        accountId: account.id,
-        promise: bgPromise,
-      });
-
-      await Promise.race([bgPromise, new Promise<void>((resolve) => setTimeout(resolve, waitMs))]);
-      return this.store.getJob(job.id);
-    } finally {
-      if (!handedOffToBackground) {
-        this.releaseAccount(account.id);
-        if (jobId) this.releaseClip(jobId);
-      }
+    if (!slot.startedImmediately) {
+      return job;
     }
+
+    const waitMs = Math.min(options.maxCallMs ?? this.initialWaitSeconds * 1_000, MAX_MCP_TOOL_CALL_SECONDS * 1_000);
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      lifecyclePromise,
+      new Promise<void>((resolve) => {
+        waitTimer = setTimeout(resolve, waitMs);
+        waitTimer.unref?.();
+      }),
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
+    if (submitErrorState.hasError) throw submitErrorState.error;
+    return this.store.getJob(job.id);
   }
 
   /** A clip job "completed" with a picture is running again: its own chat is read again until the clip is there. */
@@ -1078,12 +1193,35 @@ export class MuseService {
       return job;
     }
 
-    const active = this.activeRuns.get(job.id);
-    if (active && waitSeconds > 0) {
-      await Promise.race([
-        active.promise,
-        new Promise<void>((resolve) => setTimeout(resolve, Math.min(waitSeconds, MAX_MCP_TOOL_CALL_SECONDS) * 1_000)),
-      ]);
+    if (this.jobQueue.isQueued(job.id)) {
+      const queuedPromise = this.trackedJobs.get(job.id);
+      if (queuedPromise && waitSeconds > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          queuedPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.min(waitSeconds * 1_000, 1_500));
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      return this.store.getJob(job.id);
+    }
+
+    const tracked = this.trackedJobs.get(job.id) ?? this.activeRuns.get(job.id)?.promise;
+    if (tracked) {
+      if (waitSeconds > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          tracked,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.min(waitSeconds, MAX_MCP_TOOL_CALL_SECONDS) * 1_000);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
       return this.store.getJob(job.id);
     }
 

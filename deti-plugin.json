@@ -1,7 +1,7 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
@@ -73,8 +73,11 @@
       "jobId": "jobId"
     },
     "parallel": {
-      "image": 4,
-      "video": 2,
+      "image": 2,
+      "video": 1,
+      "maxTotalImage": 4,
+      "maxTotalVideo": 2,
+      "maxBrowsers": 3,
       "quotaBulk": 6,
       "resetBulk": 6
     }
