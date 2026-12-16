@@ -257,6 +257,7 @@ test("MuseService.submitJob queues excess jobs immediately and refreshJob does n
             threadUrl: "https://muse.ai/thread/11111111-1111-1111-1111-111111111111",
           };
         },
+        downloadOriginals: async (page, job, dir, download) => download(page, [], dir, { jobId: job.id }),
         downloadMediaUrls: async (_page, _urls, outDir, opts) => {
           const outFile = path.join(outDir, `${opts.jobId}.png`);
           await writeFile(outFile, Buffer.from("png"));

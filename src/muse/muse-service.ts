@@ -31,6 +31,7 @@ import { probeMuseAuth, requireMuseSession } from "./access-detector.js";
 import { runMuseAccountQuotaCheck, runMuseAttachBrowser, verifyAndSyncMuseSession } from "./quota-checker.js";
 import { runSubmitWithComposerRecovery } from "./composer-wait.js";
 import { closeMediaLightboxIfOpen, evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
+import { downloadOriginals, verifiedCache } from "./image-original.js";
 import {
   buildFailureFromErrorText,
   downloadMediaUrls,
@@ -55,9 +56,10 @@ export interface MuseDriver {
   readMessages: typeof readMessages;
   listChats: typeof listChats;
   downloadMediaUrls: typeof downloadMediaUrls;
+  downloadOriginals: typeof downloadOriginals;
   resetMuseOnPage: typeof resetMuseOnPage;
 }
-const LIVE_DRIVER: MuseDriver = { requireMuseSession, submitPrompt, pollAssistantReply, openChat, readMessages, listChats, downloadMediaUrls, resetMuseOnPage };
+const LIVE_DRIVER: MuseDriver = { requireMuseSession, submitPrompt, pollAssistantReply, openChat, readMessages, listChats, downloadMediaUrls, downloadOriginals, resetMuseOnPage };
 type MusePage = Parameters<typeof openChat>[0];
 
 export interface MuseServiceOptions {
@@ -1349,7 +1351,7 @@ export class MuseService {
     const targetDir = outputDir?.trim() ? path.resolve(outputDir.trim()) : job.outputDirectory;
 
     const existing = job.downloadedFiles.filter((file) => existsSync(file));
-    if (existing.length > 0 && targetDir === job.outputDirectory) {
+    if (existing.length > 0 && targetDir === job.outputDirectory && (job.kind !== "image" || (await verifiedCache(job)))) {
       return job;
     }
 
@@ -1359,6 +1361,18 @@ export class MuseService {
       await this.driver.requireMuseSession(page, this.museUrl);
       if (job.threadUrl) {
         await this.driver.openChat(page, this.museUrl, job.threadUrl);
+      }
+      if (job.kind === "image") {
+        const dl = await this.driver.downloadOriginals(page, job, targetDir, this.driver.downloadMediaUrls);
+        job.downloadedFiles = dl.savedPaths;
+        job.mediaProbe = dl.probes;
+        job.outputDirectory = targetDir;
+        job.status = "completed";
+        job.progress = 100;
+        delete job.error;
+        delete job.errorCode;
+        await this.store.saveJob(job);
+        return;
       }
       const hasOnlyBlobUrls =
         job.mediaUrls.length === 0 || job.mediaUrls.every((url) => url.startsWith("blob:"));
@@ -1758,9 +1772,25 @@ export class MuseService {
       await this.store.saveJob(job);
       let dl: Awaited<ReturnType<MuseDriver["downloadMediaUrls"]>>;
       try {
-        dl = await this.driver.downloadMediaUrls(page, urls, job.outputDirectory, {
-          jobId: job.id, ...(job.fileName ? { stem: job.fileName } : {}), fallbackMediaType: clip ? "video" : "image",
-        });
+        dl =
+          job.kind === "image"
+            ? await this.driver.downloadOriginals(page, job, job.outputDirectory, this.driver.downloadMediaUrls)
+            : await this.driver.downloadMediaUrls(page, urls, job.outputDirectory, {
+                jobId: job.id,
+                ...(job.fileName ? { stem: job.fileName } : {}),
+                fallbackMediaType: clip ? "video" : "image",
+              });
+      } catch (error) {
+        if (job.kind === "image") {
+          return this.failJob(job, {
+            code: "download_failed",
+            message:
+              error instanceof MuseError
+                ? error.message
+                : "Could not verify Muse original. Retry muse_download_job.",
+          });
+        }
+        throw error;
       } finally {
         if (clip) await closeMediaLightboxIfOpen(page).catch(() => undefined);
       }

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.4
+
+- Fix: download full-resolution original images from the Muse AI lightbox (`src/muse/image-original.ts`) instead of small chat card thumbnails (`498×280`), matching each lightbox image against the card thumbnail's 32×18 pixel fingerprint and verifying dimensions, orientation, same-origin URL, and SHA-256 cache integrity with per-card timeout budgets.
+
+## 1.0.3
+
+- Added rolling concurrency queue and idle browser pool cap.
+
+## 1.0.2
+
+- Added bulk account quota (`muse_account_quota_bulk`) and bulk Muse reset (`muse_reset_muse_bulk`) tools, plus video card extraction fixes.
+
+## 1.0.1
+
+- Fixed bundle `playwright-core` require shim recursion.
+
+## 1.0.0
+
+- Synced Deti Hub fixes, GPM CDP attach, quota parser, and standalone ESM bundle (`dist/index.mjs`).
+
 ## 0.3.0
 
 - Security: the local session bridge (`POST /session` on `127.0.0.1:37421–37440`) now accepts a browser session only with `X-Deti-Runtime-Secret` equal to `DETI_RUNTIME_SECRET` (constant-time compare); no Origin, an extension Origin alone, or a wrong secret answer `403` and are logged with the reason only. `/status` and `/health` no longer name pending account ids or labels. Deti Bridge now seals a session to Deti, which hands it over.
