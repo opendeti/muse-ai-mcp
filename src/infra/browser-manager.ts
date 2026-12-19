@@ -653,7 +653,7 @@ export class BrowserManager {
                 : []),
               ...(effectiveProxy?.bypass ? [`--proxy-bypass-list=${effectiveProxy.bypass}`] : []),
               ...(headless
-                ? ["--headless=new"]
+                ? ["--headless=new", "--window-size=1200,860"]
                 : visibility === "background"
                   ? ["--new-window", "--start-minimized", "--window-position=100,60", "--window-size=1200,860"]
                   : ["--new-window", "--window-position=100,60", "--window-size=1200,860"]),

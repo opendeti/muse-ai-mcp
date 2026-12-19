@@ -99,19 +99,36 @@ export async function waitForHydratedChat(
       .first()
       .isVisible()
       .catch(() => false);
+    const anyEditorVisible =
+      hydratedEditorVisible ||
+      (await page.locator(MUSE_SELECTORS.editor).first().isVisible().catch(() => false));
 
-    if (motion === "complete" && Date.now() - stableSince >= 400) {
+    if (motion === "complete" && anyEditorVisible && Date.now() - stableSince >= 400) {
       break;
     }
-    if ((hydratedEditorVisible || count > 0) && Date.now() - stableSince >= 800) {
+    if ((hydratedEditorVisible || (count > 0 && anyEditorVisible)) && Date.now() - stableSince >= 800) {
       break;
     }
-    if (/\/thread\/new(?:[/?#]|$)/i.test(page.url()) && count === 0 && Date.now() - stableSince >= 1_500) {
-      break;
+    if (/\/thread\/new(?:[/?#]|$)/i.test(page.url()) && count === 0 && anyEditorVisible) {
+      const waitFloor = hydratedEditorVisible ? 1_500 : 4_000;
+      if (Date.now() - stableSince >= waitFloor) {
+        break;
+      }
     }
     await sleep(200);
   }
   await dismissBlockingOverlays(page);
+  const editorReadyAfterHydration = await page
+    .locator(MUSE_SELECTORS.editor)
+    .first()
+    .isVisible()
+    .catch(() => false);
+  if (!editorReadyAfterHydration) {
+    await waitForComposer(page, Math.min(timeoutMs, 15_000), {
+      ...(museUrl ? { museUrl } : {}),
+      ...(recoveryUrl ? { recoveryUrl } : {}),
+    });
+  }
 }
 
 async function ensureChatSwitcherOpen(page: Page): Promise<void> {
@@ -392,8 +409,29 @@ export async function submitPrompt(
   if (options.newThread && beforeUserCount > 0) {
     throw new MuseError("browser_error", "The chat opened for a new job already holds messages; the prompt was not sent into it.");
   }
-  const editor = page.locator(MUSE_SELECTORS.editor).first();
-  await editor.click();
+  await dismissBlockingOverlays(page);
+  let editor = page.locator(MUSE_SELECTORS.editor).first();
+  if (!(await editor.isVisible().catch(() => false))) {
+    await waitForComposer(page, 20_000, { museUrl });
+    editor = page.locator(MUSE_SELECTORS.editor).first();
+  }
+  try {
+    await editor.click({ timeout: 15_000 });
+  } catch (firstClickError) {
+    await dismissBlockingOverlays(page);
+    await waitForComposer(page, 15_000, { museUrl });
+    editor = page.locator(MUSE_SELECTORS.editor).first();
+    try {
+      await editor.click({ timeout: 15_000 });
+    } catch (retryClickError) {
+      const detail = retryClickError instanceof Error ? retryClickError.message : String(retryClickError);
+      throw new MuseError(
+        "browser_error",
+        `Muse AI composer click failed while page was hydrating or warming up: ${detail}`,
+        { retryable: true, cause: firstClickError },
+      );
+    }
+  }
   await sleep(200);
   await page.keyboard.press("Control+A").catch(() => undefined);
   await page.keyboard.press("Delete").catch(() => undefined);

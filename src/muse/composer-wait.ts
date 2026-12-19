@@ -196,7 +196,7 @@ export function isRecoverablePreSubmitComposerError(error: unknown): boolean {
     if (error.code === "browser_error") {
       return (
         error.retryable ||
-        /composer input did not become visible|did not open a new, empty chat|setInputFiles|input\[type="file"\]|page\.goto.*Timeout|did not reach Muse AI|never reached Muse|AsyncSocketException|ERR_CONNECTION_RESET|ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|\b50[234]\b|empty body|hydration|timeout|page is closed|Execution context was destroyed/i.test(
+        /composer input did not become visible|did not open a new, empty chat|setInputFiles|input\[type="file"\]|page\.goto.*Timeout|locator\.(?:click|fill|focus).*Timeout|data-lexical-editor|data-hatch-composer|did not reach Muse AI|never reached Muse|AsyncSocketException|ERR_CONNECTION_RESET|ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|\b50[234]\b|empty body|hydration|timeout|page is closed|Execution context was destroyed/i.test(
           error.message,
         )
       );
@@ -205,7 +205,7 @@ export function isRecoverablePreSubmitComposerError(error: unknown): boolean {
   }
   const msg = error instanceof Error ? error.message : String(error);
   if (/needs_login|blocked_prompt|quota_exceeded|already holds messages/i.test(msg) || /never reached Muse(?! AI)/i.test(msg)) return false;
-  return /composer input did not become visible|did not open a new, empty chat|setInputFiles|input\[type="file"\]|page\.goto.*Timeout|did not reach Muse AI/i.test(
+  return /composer input did not become visible|did not open a new, empty chat|setInputFiles|input\[type="file"\]|page\.goto.*Timeout|locator\.(?:click|fill|focus).*Timeout|data-lexical-editor|data-hatch-composer|did not reach Muse AI/i.test(
     msg,
   );
 }

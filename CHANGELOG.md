@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.5
+
+- Fix: pass `--window-size=1200,860` to `--headless=new` Chrome launches so Muse AI renders desktop layout instead of a mobile drawer overlay (`src/infra/browser-manager.ts`).
+- Fix: harden cold-container warmup & hydration in `waitForHydratedChat` and `submitPrompt` so `editor.click()` waits for a live editor after hydration swaps out `prehydration-input`, retries cleanly on transient click timeouts, and lets `runSubmitWithComposerRecovery` recover from `locator.click` timeouts (`src/muse/chat-driver.ts`, `src/muse/composer-wait.ts`).
+
 ## 1.0.4
 
 - Fix: download full-resolution original images from the Muse AI lightbox (`src/muse/image-original.ts`) instead of small chat card thumbnails (`498×280`), matching each lightbox image against the card thumbnail's 32×18 pixel fingerprint and verifying dimensions, orientation, same-origin URL, and SHA-256 cache integrity with per-card timeout budgets.

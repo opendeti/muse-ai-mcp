@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { Page } from "playwright-core";
+import { MuseError } from "../../src/domain/errors.js";
+import {
+  isRecoverablePreSubmitComposerError,
+  runSubmitWithComposerRecovery,
+} from "../../src/muse/composer-wait.js";
 import { formatMusePrompt } from "../../src/muse/muse-service.js";
 import { MUSE_SELECTORS } from "../../src/muse/selectors.js";
 
@@ -49,4 +55,64 @@ test("formatMusePrompt keeps chat prompts verbatim and formats image/video hints
     }),
     "Generate a video (9:16 aspect ratio): Drone flying over Ha Long Bay",
   );
+});
+
+test("isRecoverablePreSubmitComposerError recovers from locator.click warmup timeout while guarding non-retryable errors", () => {
+  const clickTimeout = new Error(
+    'locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for locator(\'[data-lexical-editor="true"], [data-hatch-composer-root] [contenteditable="true"]\').first()',
+  );
+  assert.equal(isRecoverablePreSubmitComposerError(clickTimeout), true);
+  assert.equal(
+    isRecoverablePreSubmitComposerError(
+      new MuseError("browser_error", "Muse AI composer click failed while page was hydrating or warming up", {
+        retryable: true,
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isRecoverablePreSubmitComposerError(new MuseError("needs_login", "Muse AI session is not signed in")),
+    false,
+  );
+  assert.equal(
+    isRecoverablePreSubmitComposerError(new MuseError("quota_exceeded", "Quota reached")),
+    false,
+  );
+  assert.equal(
+    isRecoverablePreSubmitComposerError(
+      new MuseError("browser_error", "The chat opened for a new job already holds messages; the prompt was not sent."),
+    ),
+    false,
+  );
+});
+
+test("runSubmitWithComposerRecovery refreshes session and retries once after a composer click timeout", async () => {
+  let opens = 0;
+  let closes = 0;
+  let submits = 0;
+  const fakePage = {} as Page;
+
+  const result = await runSubmitWithComposerRecovery({
+    canCloseSession: true,
+    freshUrl: "https://muse.ai/thread/new",
+    openPage: async () => {
+      opens += 1;
+      return fakePage;
+    },
+    closeSession: async () => {
+      closes += 1;
+    },
+    submit: async () => {
+      submits += 1;
+      if (submits === 1) {
+        throw new Error('locator.click: Timeout 10000ms exceeded waiting for [data-lexical-editor="true"]');
+      }
+      return "submitted-ok";
+    },
+  });
+
+  assert.equal(result, "submitted-ok");
+  assert.equal(opens, 2);
+  assert.equal(closes, 1);
+  assert.equal(submits, 2);
 });
