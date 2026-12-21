@@ -20,6 +20,14 @@ const VIDEO_NOT_FOUND_RE = /video not found|\bkhong tim thay video\b/i;
 const ACTIVE_PROGRESS_RE = /\b(?:generating|rendering|creating|working on|processing|in progress|queued|please wait|dang tao)\b/i;
 const PAGE_ALERT_MATCH_RE =
   /rate.?limit|quota|limit|token|credit|too many requests|try again|come back|unavailable|error|failed|blocked|policy|exceeded|reached|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
+const BENIGN_PAGE_ALERT_RE =
+  /scheduled\s+tasks?|couldn['’]?t\s+refresh\s+scheduled\s+tasks?|failed\s+to\s+(?:load|refresh|fetch)\s+scheduled\s+tasks?|khong\s+the\s+lam\s+moi\s+tac\s+vu\s+da\s+len\s+lich/i;
+
+/** Returns true for background UI notices (e.g. sidebar scheduled-tasks refresh failures) that must not abort media jobs. */
+export function isBenignPageAlert(rawText: string): boolean {
+  const folded = foldMuseText(rawText.trim());
+  return Boolean(folded) && BENIGN_PAGE_ALERT_RE.test(folded);
+}
 
 export interface PendingClipClassification {
   terminalError?: MuseError;
@@ -208,6 +216,7 @@ export async function findVisiblePageAlertError(page: Page): Promise<string | nu
 
   if (Array.isArray(texts)) {
     for (const raw of texts) {
+      if (isBenignPageAlert(raw)) continue;
       if (PAGE_ALERT_MATCH_RE.test(foldMuseText(raw))) return raw.slice(0, 400);
     }
     return null;
@@ -218,7 +227,7 @@ export async function findVisiblePageAlertError(page: Page): Promise<string | nu
     const item = alerts.nth(i);
     if (!(await item.isVisible().catch(() => false))) continue;
     const raw = (await item.innerText().catch(() => "")).trim();
-    if (raw && PAGE_ALERT_MATCH_RE.test(foldMuseText(raw))) return raw.slice(0, 400);
+    if (raw && !isBenignPageAlert(raw) && PAGE_ALERT_MATCH_RE.test(foldMuseText(raw))) return raw.slice(0, 400);
   }
   return null;
 }

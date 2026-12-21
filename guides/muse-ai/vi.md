@@ -7,8 +7,8 @@ Plugin này điều khiển giao diện web **Meta Muse (`https://muse.ai`)** th
 2. **Kết nối phiên (chỉ khi `needs_login`):** gọi `muse_account_login` (KHÔNG mở cửa sổ trình duyệt riêng). Người dùng mở extension **Deti Bridge** ngay trên Chrome/Edge đã đăng nhập sẵn `https://muse.ai`, chọn **Muse AI** rồi bấm **Connect Muse AI**; sau đó gọi lại `muse_account_status` để xác nhận.
 3. **Gửi yêu cầu / tạo ảnh / tạo video:**
    - Chat / research / tác vụ Hatch VM: dùng `muse_chat` (trả lời ngay nếu xong trong ~20s, quá giờ trả `jobId`).
-   - Tạo ảnh (Muse Image): dùng `muse_generate_image` (tối đa 4 ảnh/lần).
-   - Tạo video (Muse Video): dùng `muse_generate_video` (clip ~10s, hỗ trợ ảnh đầu vào).
+   - Tạo ảnh (Muse Image 2): dùng `muse_generate_image` (tối đa 4 ảnh gốc/lần).
+   - Tạo video (Muse Video 2): dùng `muse_generate_video` (clip 4–30s 720p kèm âm thanh gốc, hỗ trợ `durationSeconds` và ảnh đầu vào).
    - Nếu trạng thái trả về là `queued` hoặc `running`, gọi `muse_job_status` theo `jobId` cho đến khi `done` hoặc `failed` (không gửi lại prompt đang chạy).
 4. **Lưu ý chất lượng media từ Muse:**
    - Link media chia sẻ trong Muse có thời hạn (~vài ngày); plugin tự tải file về `outputDir` / `outputs/`.

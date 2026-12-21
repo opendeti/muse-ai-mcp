@@ -8,6 +8,7 @@ import {
   aspectRatioSchema,
   attachmentFilesSchema,
   createProgressReporter,
+  durationSecondsSchema,
   errorResult,
   jobOutputSchema,
   optionalAccountIdSchema,
@@ -30,11 +31,11 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
   server.registerTool(
     "muse_generate_image",
     {
-      title: "Generate Image with Muse AI",
+      title: "Generate Image with Muse Image 2",
       description:
-        "Generate 1-4 images using Meta Muse (Muse Image) and download them locally. Poll muse_job_status if status is queued or running.",
+        "Generate 1-4 images using Meta Muse (Muse Image 2) and download full-resolution originals locally. Poll muse_job_status if status is queued or running.",
       inputSchema: {
-        prompt: z.string().min(3).max(20_000).describe("Detailed visual prompt for Muse Image."),
+        prompt: z.string().min(3).max(20_000).describe("Detailed visual prompt for Muse Image 2."),
         aspectRatio: aspectRatioSchema,
         count: z.number().int().min(1).max(4).default(1).describe("Number of images to request (1-4)."),
         referenceFiles: attachmentFilesSchema,
@@ -89,12 +90,13 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
   server.registerTool(
     "muse_generate_video",
     {
-      title: "Generate Video with Muse AI",
+      title: "Generate Video with Muse Video 2",
       description:
-        "Start a Meta Muse video generation job (~10s clip, optional inputImage it starts from, optional referenceFiles such as casting pictures) and return jobId without blocking. Poll muse_job_status until done.",
+        "Start a Meta Muse Video 2 generation job (4-30s 720p clip with native synchronized audio, optional inputImage it starts from, optional referenceFiles such as casting pictures) and return jobId without blocking. Poll muse_job_status until done.",
       inputSchema: {
-        prompt: z.string().min(3).max(20_000).describe("Detailed scene and motion prompt for Muse Video."),
+        prompt: z.string().min(3).max(20_000).describe("Detailed scene and motion prompt for Muse Video 2."),
         aspectRatio: aspectRatioSchema,
+        durationSeconds: durationSecondsSchema,
         inputImage: z.string().optional().describe("Optional absolute path to the picture the clip starts from (attached first)."),
         referenceFiles: attachmentFilesSchema.describe(
           "Optional absolute paths of more reference pictures (casting, props, places), attached after inputImage; 8 files at most in all.",
@@ -135,6 +137,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             kind: "video",
             prompt: input.prompt,
             aspectRatio: input.aspectRatio,
+            ...(input.durationSeconds !== undefined ? { durationSeconds: input.durationSeconds } : {}),
             referenceFiles: refs,
             outputDirectory,
             download: true,

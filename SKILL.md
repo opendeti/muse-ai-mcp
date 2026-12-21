@@ -1,7 +1,7 @@
 # Muse AI: how to use
 
 ## What it is for
-Control Meta Muse (`https://muse.ai`) via isolated local Chromium profiles connected with Deti Bridge: send chat/Hatch VM prompts, generate images (`Muse Image`, 1–4 per call), generate videos (`Muse Video`, ~10s MP4), run multiple accounts in parallel, configure split video/reset proxies, and run Reset Muse (`Đặt lại Muse`).
+Control Meta Muse (`https://muse.ai`) via isolated local Chromium profiles connected with Deti Bridge: send chat/Hatch VM prompts, generate images (**Muse Image 2**, 1–4 per call), generate videos (**Muse Video 2**, 4–30s 720p MP4 with synchronized audio), run multiple accounts in parallel, configure split video/reset proxies, and run Reset Muse (`Đặt lại Muse`).
 
 ## Recipes
 - **Check readiness (read-only):** `muse_account_status({})` or `muse_doctor({})`.
@@ -12,7 +12,7 @@ Control Meta Muse (`https://muse.ai`) via isolated local Chromium profiles conne
 - **Chat / Hatch VM task:** `muse_chat({ prompt, newThread: true, files?: ["/abs/path"] })` → returns `{ jobId, status, reply?, files[] }`; if `queued`/`running`, poll `muse_job_status({ jobId, waitSeconds: 20 })` until `done` or `failed`.
 - **Generate images (direct, no proxy):** `muse_generate_image({ prompt, aspectRatio: "16:9", count: 1, outputDir: "<project>/.tmp" })` → poll `muse_job_status({ jobId, waitSeconds: 20 })` if `queued`/`running` → read `files[].path`.
 - **Generate video (`videoProxy` used ONLY for submit; polling & MP4 download stay direct):**
-  1. `muse_generate_video({ prompt, aspectRatio: "16:9", inputImage?: "/abs/path.png", outputDir: "<project>/.tmp" })` → returns `{ jobId, status }`.
+  1. `muse_generate_video({ prompt, aspectRatio: "16:9", durationSeconds?: 10, inputImage?: "/abs/path.png", outputDir: "<project>/.tmp" })` → returns `{ jobId, status }`.
   2. Poll `muse_job_status({ jobId, waitSeconds: 25 })` until `done` or `failed`. Never resubmit a running prompt.
   3. If `done` with empty `files`, call `muse_download_job({ jobId, outputDir })`.
 - **Split proxy (when video/reset needs US IP):** `muse_account_proxy({ accountId: "default", videoProxy: "host:port:user:pass" })` — routes ONLY video submit and `muse_reset_muse` via proxy; chat, images, polling, and MP4 downloads stay direct. Pass `"none"` to clear.
@@ -33,8 +33,8 @@ Control Meta Muse (`https://muse.ai`) via isolated local Chromium profiles conne
 - `muse_read_chat({ chat?, max?, accountId? })`: Read chat messages and media URLs (`{ count, threadUrl, messages: [{ role, text, mediaUrls[] }] }`).
 - `muse_new_chat({ accountId? })`: Open a fresh Muse thread (`{ threadUrl }`).
 - `muse_dump_dom({ accountId? })`: Save diagnostics HTML + PNG (`{ url, title, htmlPath, screenshotPath?, counts }`).
-- `muse_generate_image({ prompt, aspectRatio?, count?, referenceFiles?, outputDir?, fileName?, chat?, newThread?, accountId? })`: Generate 1–4 images (`{ jobId, status, files[] }`).
-- `muse_generate_video({ prompt, aspectRatio?, inputImage?, outputDir?, fileName?, chat?, newThread?, accountId?, proxy? })`: Generate ~10s 720p MP4 (`{ jobId, status, files[] }`).
+- `muse_generate_image({ prompt, aspectRatio?, count?, referenceFiles?, outputDir?, fileName?, chat?, newThread?, accountId? })`: Generate 1–4 full-res images with Muse Image 2 (`{ jobId, status, files[] }`).
+- `muse_generate_video({ prompt, aspectRatio?, durationSeconds?, inputImage?, referenceFiles?, outputDir?, fileName?, chat?, newThread?, accountId?, proxy? })`: Generate 4–30s 720p MP4 with Muse Video 2 (`{ jobId, status, files[] }`).
 - `muse_job_status({ jobId, waitSeconds? })`: Poll job (`{ jobId, kind, status, detailStatus, progress, reply?, files[], needsApproval?, errorCode?, error? }`).
 - `muse_list_jobs({ accountId?, status?, kind?, limit? })`: List persisted jobs without launching a browser (`{ count, jobs[] }`).
 - `muse_download_job({ jobId, outputDir? })`: Re-download job media into `outputDir` (`{ jobId, status, files[] }`).
@@ -51,8 +51,8 @@ Tool errors return `{ errorCode, message, retryable, suggestions? }`; failed job
 - **Never** read plugin source code, `dist/`, or search disk to learn usage; never echo raw proxy passwords or cookies.
 
 ## Limits
-- **Images:** `count` 1–4; `aspectRatio` in `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `auto`; up to 8 `referenceFiles` (absolute paths).
-- **Videos:** ~10s MP4 (1280×720); optional 1 `inputImage` (absolute path); `aspectRatio` in `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `auto`.
+- **Images (Muse Image 2):** `count` 1–4; `aspectRatio` in `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `auto`; up to 8 `referenceFiles` (absolute paths).
+- **Videos (Muse Video 2):** 4–30s 720p MP4 with native audio (`durationSeconds` 4–30); optional 1 `inputImage` + `referenceFiles` (up to 8 total, absolute paths); `aspectRatio` in `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `auto`.
 - **Polling:** `waitSeconds` `0`–`25` per call (default `5`); background timeout 240s (chat/image) / 360s (video).
 - **Concurrency:** Serialized per `accountId`, parallel across distinct connected accounts (up to 4 image / 2 video recommended).
 - **Media & text:** Muse web URLs expire after days — always use `files[].path`; avoid requesting Vietnamese diacritics rendered inside images/videos.

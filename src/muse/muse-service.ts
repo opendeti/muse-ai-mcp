@@ -1,6 +1,11 @@
 import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_ACCOUNT_ID, MAX_MCP_TOOL_CALL_SECONDS } from "../config/constants.js";
+import {
+  DEFAULT_ACCOUNT_ID,
+  MAX_MCP_TOOL_CALL_SECONDS,
+  MUSE_VIDEO_MAX_SECONDS,
+  MUSE_VIDEO_MIN_SECONDS,
+} from "../config/constants.js";
 import { resolveExtensionDirectory, type DataDirSource } from "../config/env.js";
 import { MuseError } from "../domain/errors.js";
 import { validateAccountId } from "../domain/paths.js";
@@ -1643,7 +1648,19 @@ export class MuseService {
       // the same clip again on the same account, sent from the proxied page (checked right before the send)
       const sendPage = await this.clipSessionPage(job.accountId, clipProxy);
       job.sentViaProxy = clipProxy.cacheKey;
-      const sent = await this.driver.submitPrompt(sendPage, this.museUrl, formatMusePrompt({ kind: job.kind, prompt: job.prompt, ...(job.aspectRatio ? { aspectRatio: job.aspectRatio } : {}), referenceFiles: job.referenceFiles, outputDirectory: job.outputDirectory, download: job.download }), {
+      const sent = await this.driver.submitPrompt(
+        sendPage,
+        this.museUrl,
+        formatMusePrompt({
+          kind: job.kind,
+          prompt: job.prompt,
+          ...(job.aspectRatio ? { aspectRatio: job.aspectRatio } : {}),
+          ...(job.durationSeconds !== undefined ? { durationSeconds: job.durationSeconds } : {}),
+          referenceFiles: job.referenceFiles,
+          outputDirectory: job.outputDirectory,
+          download: job.download,
+        }),
+        {
         newThread: true,
         ...(job.referenceFiles.length > 0 ? { attachmentPaths: job.referenceFiles } : {}),
         // its own chat is followed by its thread id: without it the job would read Muse's home page forever
@@ -1865,11 +1882,18 @@ export function formatMusePrompt(request: MuseJobRequest): string {
   const parts: string[] = [];
   if (request.kind === "image") {
     const countPart = request.count && request.count > 1 ? `Generate ${request.count} images` : "Generate an image";
+    const modelPart = /\bmuse\s+image\s*2\b/i.test(request.prompt) ? "" : " using Muse Image 2";
     const ratioPart = request.aspectRatio && request.aspectRatio !== "auto" ? ` (${request.aspectRatio} aspect ratio)` : "";
-    parts.push(`${countPart}${ratioPart}: ${request.prompt}`);
+    parts.push(`${countPart}${modelPart}${ratioPart}: ${request.prompt}`);
   } else {
+    const clampedDuration =
+      typeof request.durationSeconds === "number" && Number.isFinite(request.durationSeconds)
+        ? Math.max(MUSE_VIDEO_MIN_SECONDS, Math.min(MUSE_VIDEO_MAX_SECONDS, Math.round(request.durationSeconds)))
+        : undefined;
+    const durationPart = clampedDuration !== undefined ? `${clampedDuration}-second ` : "";
+    const modelPart = /\bmuse\s+video\s*2\b/i.test(request.prompt) ? "" : " using Muse Video 2";
     const ratioPart = request.aspectRatio && request.aspectRatio !== "auto" ? ` (${request.aspectRatio} aspect ratio)` : "";
-    parts.push(`Generate a video${ratioPart}: ${request.prompt}`);
+    parts.push(`Generate a ${durationPart}video${modelPart}${ratioPart}: ${request.prompt}`);
   }
   return parts.join(" ");
 }

@@ -917,10 +917,13 @@ async function clickFirstMatchingControl(
   pattern: RegExp,
   timeoutMs = 4_000,
   waitMs = 0,
+  options: { scopeSelector?: string; excludeTestIds?: string[] } = {},
 ): Promise<boolean> {
   const deadline = Date.now() + Math.max(0, waitMs);
+  const exclude = new Set(options.excludeTestIds ?? []);
   while (true) {
-    const candidates = page.locator(
+    const base = options.scopeSelector ? page.locator(options.scopeSelector) : page;
+    const candidates = base.locator(
       'button, [role="menuitem"], [role="tab"], [role="button"], [role="option"], [role="listitem"], a',
     );
     const count = await candidates.count().catch(() => 0);
@@ -931,6 +934,10 @@ async function clickFirstMatchingControl(
       const ariaHidden = await item.getAttribute("aria-hidden").catch(() => null);
       const dataAriaHidden = await item.getAttribute("data-aria-hidden").catch(() => null);
       if (ariaHidden === "true" || dataAriaHidden === "true") continue;
+      if (exclude.size > 0) {
+        const testId = await item.getAttribute("data-testid").catch(() => null);
+        if (testId && exclude.has(testId)) continue;
+      }
       const text =
         (await item.innerText().catch(() => "")) ||
         (await item.getAttribute("aria-label").catch(() => "")) ||
@@ -942,14 +949,16 @@ async function clickFirstMatchingControl(
       }
     }
 
-    const dialogTextMatch = page.locator(MUSE_SELECTORS.dialog).getByText(pattern);
-    const textCount = await dialogTextMatch.count().catch(() => 0);
-    for (let i = 0; i < textCount; i += 1) {
-      const item = dialogTextMatch.nth(i);
-      if (!(await item.isVisible().catch(() => false))) continue;
-      await item.scrollIntoViewIfNeeded().catch(() => undefined);
-      await item.click({ timeout: timeoutMs });
-      return true;
+    if (!options.scopeSelector) {
+      const dialogTextMatch = page.locator(MUSE_SELECTORS.dialog).getByText(pattern);
+      const textCount = await dialogTextMatch.count().catch(() => 0);
+      for (let i = 0; i < textCount; i += 1) {
+        const item = dialogTextMatch.nth(i);
+        if (!(await item.isVisible().catch(() => false))) continue;
+        await item.scrollIntoViewIfNeeded().catch(() => undefined);
+        await item.click({ timeout: timeoutMs });
+        return true;
+      }
     }
 
     if (Date.now() >= deadline) return false;
@@ -958,31 +967,43 @@ async function clickFirstMatchingControl(
 }
 
 async function collectVisibleDialogControls(page: Page): Promise<string[]> {
-  return page.evaluate((dialogSel) => {
-    const root = document.querySelector(dialogSel) || document.body;
-    const items = [
-      ...root.querySelectorAll(
-        'button, [role="menuitem"], [role="tab"], [role="button"], [role="checkbox"], [role="switch"], a, input, label, h1, h2, h3',
-      ),
-    ];
-    const labels: string[] = [];
-    for (const el of items) {
-      const htmlEl = el as HTMLElement;
-      if (htmlEl.offsetParent === null) continue;
-      const text = (
-        htmlEl.innerText ||
-        el.getAttribute("aria-label") ||
-        el.getAttribute("placeholder") ||
-        ""
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      if (text && !labels.includes(text)) {
-        labels.push(text.slice(0, 120));
+  return page.evaluate(
+    ({ dialogSel, menuSel }) => {
+      const isVisibleEl = (el: Element): boolean => {
+        const htmlEl = el as HTMLElement;
+        const rect = htmlEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const style = window.getComputedStyle(htmlEl);
+        return style.display !== "none" && style.visibility !== "hidden";
+      };
+      const visibleDialog = [...document.querySelectorAll(dialogSel)].reverse().find(isVisibleEl);
+      const visibleMenu = [...document.querySelectorAll(menuSel)].reverse().find(isVisibleEl);
+      const root = visibleDialog || visibleMenu || document.body;
+      const items = [
+        ...root.querySelectorAll(
+          'button, [role="menuitem"], [role="tab"], [role="button"], [role="checkbox"], [role="switch"], a, input, label, h1, h2, h3',
+        ),
+      ];
+      const labels: string[] = [];
+      for (const el of items) {
+        if (!isVisibleEl(el)) continue;
+        const htmlEl = el as HTMLElement;
+        const text = (
+          htmlEl.innerText ||
+          el.getAttribute("aria-label") ||
+          el.getAttribute("placeholder") ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim();
+        if (text && !labels.includes(text)) {
+          labels.push(text.slice(0, 120));
+        }
       }
-    }
-    return labels.slice(0, 40);
-  }, MUSE_SELECTORS.dialog);
+      return labels.slice(0, 40);
+    },
+    { dialogSel: MUSE_SELECTORS.dialog, menuSel: MUSE_SELECTORS.menuSurface },
+  );
 }
 
 async function findFirstVisible(page: Page, selector: string) {
@@ -1034,7 +1055,7 @@ export async function resetMuseOnPage(
 
   if (settingsTrigger) {
     await settingsTrigger.click({ timeout: 5_000 });
-    await sleep(250);
+    await sleep(450);
   } else if (!(await findFirstVisible(page, MUSE_SELECTORS.dialog))) {
     const visibleControls = await collectVisibleDialogControls(page);
     throw new MuseError("ui_changed", "Could not find visible Muse AI Settings button on the page.", [
@@ -1044,18 +1065,28 @@ export async function resetMuseOnPage(
   }
 
   const dataControlsPattern = /quyền kiểm soát dữ liệu|kiểm soát dữ liệu|data\s*controls/i;
-  let openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 2_500);
+  const settingsItemPattern = /^(?:cài đặt|settings)(?:\s|$)/i;
+  let openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 1_500);
   if (!openedDataControls) {
-    const settingsMenuItem = page.locator('[role="menuitem"]').filter({ hasText: /^(?:cài đặt|settings)$/i });
-    let openedSettingsItem = false;
-    if ((await settingsMenuItem.count().catch(() => 0)) > 0 && (await settingsMenuItem.first().isVisible().catch(() => false))) {
-      await settingsMenuItem.first().click({ timeout: 4_000 });
-      openedSettingsItem = true;
-    } else if (!(await findFirstVisible(page, MUSE_SELECTORS.dialog))) {
-      openedSettingsItem = await clickFirstMatchingControl(page, /^(?:cài đặt|settings)$/i, 4_000, 1_500);
+    // Clicking `hatch-dock-more` (aria-label="Settings") may open a popover/menu first.
+    // Never re-click `hatch-dock-more` itself (which would close the menu).
+    let openedSettingsItem = await clickFirstMatchingControl(page, settingsItemPattern, 4_000, 1_500, {
+      scopeSelector: MUSE_SELECTORS.menuSurface,
+      excludeTestIds: ["hatch-dock-more"],
+    });
+    if (!openedSettingsItem) {
+      const settingsMenuItem = page.locator('[role="menuitem"]').filter({ hasText: settingsItemPattern });
+      if ((await settingsMenuItem.count().catch(() => 0)) > 0 && (await settingsMenuItem.first().isVisible().catch(() => false))) {
+        await settingsMenuItem.first().click({ timeout: 4_000 });
+        openedSettingsItem = true;
+      } else if (!(await findFirstVisible(page, MUSE_SELECTORS.dialog))) {
+        openedSettingsItem = await clickFirstMatchingControl(page, settingsItemPattern, 4_000, 1_000, {
+          excludeTestIds: ["hatch-dock-more"],
+        });
+      }
     }
     if (openedSettingsItem) {
-      await sleep(300);
+      await sleep(350);
       openedDataControls = await clickFirstMatchingControl(page, dataControlsPattern, 4_000, 3_000);
     }
   }

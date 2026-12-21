@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { MUSE_VIDEO_MAX_SECONDS, MUSE_VIDEO_MIN_SECONDS } from "./config/constants.js";
 import { loadRuntimeConfig, takeRuntimeSecret } from "./config/env.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./domain/paths.js";
 import { findBrowserExecutable } from "./infra/browser-detector.js";
@@ -190,7 +191,7 @@ async function main(): Promise<void> {
       const prompt = args[2];
       if (!prompt || prompt.startsWith("--")) {
         console.error(
-          `Usage: deti-muse-cli generate ${sub} "<prompt>" [--out <abs-dir>] [--ratio 16:9] [--file <abs-path>] [--wait 120]`,
+          `Usage: deti-muse-cli generate ${sub} "<prompt>" [--out <abs-dir>] [--ratio 16:9] [--duration 10] [--file <abs-path>] [--wait 120]`,
         );
         process.exitCode = 1;
         return;
@@ -200,6 +201,13 @@ async function main(): Promise<void> {
       const ratio = optionValue(rest, "--ratio");
       const accountId = optionValue(rest, "--account");
       const countRaw = optionValue(rest, "--count");
+      const durationRaw = optionValue(rest, "--duration");
+      const parsedDuration =
+        sub === "video" && durationRaw !== undefined ? Number.parseInt(durationRaw, 10) : undefined;
+      const durationSeconds =
+        parsedDuration !== undefined && Number.isFinite(parsedDuration)
+          ? Math.max(MUSE_VIDEO_MIN_SECONDS, Math.min(MUSE_VIDEO_MAX_SECONDS, parsedDuration))
+          : undefined;
       const proxyArg = optionValue(rest, "--proxy");
       const fileArg = optionValue(rest, "--file");
       const referenceFiles = fileArg ? assertExistingFiles([fileArg]) : [];
@@ -211,6 +219,7 @@ async function main(): Promise<void> {
         prompt,
         newThread: true,
         ...(ratio ? { aspectRatio: ratio } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
         ...(sub === "image" && countRaw ? { count: Number.parseInt(countRaw, 10) } : {}),
         ...(proxyArg !== undefined ? { proxy: proxyArg } : {}),
         referenceFiles,

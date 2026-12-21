@@ -127,6 +127,7 @@ export interface MuseJobRequest {
   newThread?: boolean;
   referenceFiles: string[];
   aspectRatio?: string;
+  durationSeconds?: number;
   count?: number;
   outputDirectory: string;
   download: boolean;
@@ -147,6 +148,7 @@ export interface MuseJob {
   newThread?: boolean;
   threadUrl?: string;
   aspectRatio?: string;
+  durationSeconds?: number;
   count?: number;
   referenceFiles: string[];
   outputDirectory: string;

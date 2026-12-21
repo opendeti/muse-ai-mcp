@@ -8,12 +8,14 @@ import {
 } from "../../src/muse/composer-wait.js";
 import { formatMusePrompt } from "../../src/muse/muse-service.js";
 import { MUSE_SELECTORS } from "../../src/muse/selectors.js";
+import { findVisiblePageAlertError, isBenignPageAlert } from "../../src/muse/video-card.js";
 
 test("MUSE_SELECTORS includes required Hatch/Muse web selectors", () => {
   assert.equal(MUSE_SELECTORS.composerRoot, "[data-hatch-composer-root]");
   assert.equal(MUSE_SELECTORS.stopButton, '[data-testid="hatch-composer-stop-button"]');
   assert.equal(MUSE_SELECTORS.threadRow, '[data-testid="hatch-thread-row"]');
   assert.equal(MUSE_SELECTORS.assistantMessage, '[data-message-item][data-message-role="assistant"]');
+  assert.ok(MUSE_SELECTORS.menuSurface.includes('[role="menu"]'));
 });
 
 test("formatMusePrompt keeps chat prompts verbatim and formats image/video hints cleanly", () => {
@@ -40,7 +42,7 @@ test("formatMusePrompt keeps chat prompts verbatim and formats image/video hints
       outputDirectory: "C:\\tmp",
       download: true,
     }),
-    "Generate 2 images (16:9 aspect ratio): A golden lotus pond at dawn",
+    "Generate 2 images using Muse Image 2 (16:9 aspect ratio): A golden lotus pond at dawn",
   );
 
   assert.equal(
@@ -53,7 +55,59 @@ test("formatMusePrompt keeps chat prompts verbatim and formats image/video hints
       outputDirectory: "C:\\tmp",
       download: true,
     }),
-    "Generate a video (9:16 aspect ratio): Drone flying over Ha Long Bay",
+    "Generate a video using Muse Video 2 (9:16 aspect ratio): Drone flying over Ha Long Bay",
+  );
+
+  assert.equal(
+    formatMusePrompt({
+      accountId: "default",
+      kind: "video",
+      prompt: "Drone flying over Ha Long Bay",
+      aspectRatio: "21:9",
+      durationSeconds: 18,
+      referenceFiles: [],
+      outputDirectory: "C:\\tmp",
+      download: true,
+    }),
+    "Generate a 18-second video using Muse Video 2 (21:9 aspect ratio): Drone flying over Ha Long Bay",
+  );
+
+  assert.equal(
+    formatMusePrompt({
+      accountId: "default",
+      kind: "video",
+      prompt: "Use Muse Video 2 to animate the lotus",
+      aspectRatio: "auto",
+      durationSeconds: 12,
+      referenceFiles: [],
+      outputDirectory: "C:\\tmp",
+      download: true,
+    }),
+    "Generate a 12-second video: Use Muse Video 2 to animate the lotus",
+  );
+});
+
+test("findVisiblePageAlertError ignores benign scheduled-tasks toasts while catching real errors", async () => {
+  assert.equal(isBenignPageAlert("Couldn't refresh scheduled tasks.\nTry again"), true);
+  assert.equal(isBenignPageAlert("Failed to load scheduled tasks"), true);
+  assert.equal(isBenignPageAlert("Daily video limit reached. Try again later."), false);
+
+  const makeFakePage = (alerts: string[]) =>
+    ({
+      locator: () => ({
+        evaluateAll: async () => alerts,
+      }),
+    }) as unknown as Page;
+
+  assert.equal(
+    await findVisiblePageAlertError(makeFakePage(["Couldn't refresh scheduled tasks.\nTry again"])),
+    null,
+  );
+  assert.equal(
+    await findVisiblePageAlertError(
+      makeFakePage(["Couldn't refresh scheduled tasks.\nTry again", "Rate limit exceeded. Try again in 2 hours."]),
+    ),
+    "Rate limit exceeded. Try again in 2 hours.",
   );
 });
 

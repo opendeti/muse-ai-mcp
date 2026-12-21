@@ -67,6 +67,14 @@ test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti
       "muse_set_default_account",
     ]);
 
+    const imgTool = listed.tools.find((t) => t.name === "muse_generate_image");
+    const vidTool = listed.tools.find((t) => t.name === "muse_generate_video");
+    const imgProps = (imgTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {};
+    const vidProps = (vidTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {};
+    assert.equal("model" in imgProps, false);
+    assert.equal("model" in vidProps, false);
+    assert.equal("durationSeconds" in vidProps, true);
+
     const doctor = await client.callTool({ name: "muse_doctor", arguments: {} });
     assert.equal(doctor.isError, undefined);
     const doctorStructured = doctor.structuredContent as {

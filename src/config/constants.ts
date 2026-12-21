@@ -30,7 +30,10 @@ export const BRIDGE_MAX_BODY_BYTES = 5 * 1024 * 1024;
 export const BRIDGE_SESSION_TTL_MS = 5 * 60 * 1000;
 export const MUSE_COOKIE_DOMAINS = ["muse.ai", "meta.ai", "meta.com", "facebook.com"] as const;
 
-export const ASPECT_RATIO_ENUM = ["16:9", "9:16", "1:1", "4:3", "3:4", "auto"] as const;
+export const MUSE_VIDEO_MIN_SECONDS = 4;
+export const MUSE_VIDEO_MAX_SECONDS = 30;
+
+export const ASPECT_RATIO_ENUM = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "auto"] as const;
 
 export const MEDIA_MIME_TO_EXT: Readonly<Record<string, string>> = {
   "video/mp4": ".mp4",

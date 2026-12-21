@@ -23,5 +23,7 @@ export const MUSE_SELECTORS = {
   avatarLayerVideo: 'video[data-hatch-media-owner="avatar-layer"]',
   approvalStack: "[data-hatch-composer-approval-stack]",
   settingsButton: '[data-testid="hatch-dock-more"], button[aria-label="Cài đặt"], button[aria-label="Settings"]',
+  menuSurface:
+    '[role="menu"], [data-radix-popper-content-wrapper], [data-slot="dropdown-menu-content"], [data-slot="popover-content"]',
   dialog: '[role="dialog"], [role="alertdialog"]',
 } as const;

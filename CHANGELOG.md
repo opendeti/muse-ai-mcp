@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6
+
+- Feat: migrate plugin manifest, tool schemas, CLI, and prompt hints exclusively to **Muse Image 2** (`muse-image-2`) and **Muse Video 2** (`muse-video-2`), adding `durationSeconds` (`4`–`30`s) for video generation and `21:9` aspect ratio support.
+- Fix: ignore benign background UI alerts/toasts such as `"Couldn't refresh scheduled tasks."` so unrelated sidebar notices never abort active image/video jobs (`src/muse/video-card.ts`).
+- Fix: prevent `resetMuseOnPage` from re-clicking `hatch-dock-more` (which closed the opened Settings popover) and inspect open Radix menu/popover surfaces before falling back to `document.body` (`src/muse/chat-driver.ts`).
+
 ## 1.0.5
 
 - Fix: pass `--window-size=1200,860` to `--headless=new` Chrome launches so Muse AI renders desktop layout instead of a mobile drawer overlay (`src/infra/browser-manager.ts`).

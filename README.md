@@ -1,6 +1,6 @@
 # Deti Muse AI MCP Plugin (`@deti/muse-ai-mcp`)
 
-Plugin MCP chuẩn **kho plugin Deti** (transport `stdio`, khai báo tại [`deti-plugin.json`](deti-plugin.json)) để chat, chạy tác vụ Hatch VM, tạo ảnh (**Muse Image**) và tạo video (**Muse Video**) qua giao diện web **Meta Muse (`https://muse.ai`)** bằng hồ sơ trình duyệt Chromium cục bộ tách biệt — **không cần API key, không lưu mật khẩu Meta**.
+Plugin MCP chuẩn **kho plugin Deti** (transport `stdio`, khai báo tại [`deti-plugin.json`](deti-plugin.json)) để chat, chạy tác vụ Hatch VM, tạo ảnh (**Muse Image 2**) và tạo video (**Muse Video 2**, 4–30s) qua giao diện web **Meta Muse (`https://muse.ai`)** bằng hồ sơ trình duyệt Chromium cục bộ tách biệt — **không cần API key, không lưu mật khẩu Meta**.
 
 ---
 
@@ -60,8 +60,8 @@ Xem hướng dẫn chi tiết, công thức gọi tool, xử lý lỗi và giớ
 | `muse_read_chat` | Đọc nội dung tin nhắn và link media của một cuộc trò chuyện |
 | `muse_new_chat` | Mở side chat / luồng chat mới |
 | `muse_dump_dom` | Chụp HTML & ảnh màn hình chẩn đoán vào `diagnostics/` khi UI thay đổi |
-| `muse_generate_image` | Tạo 1–4 ảnh với Muse Image và tải về máy |
-| `muse_generate_video` | Tạo video (~10s, tuỳ chọn `inputImage`) và tải về máy |
+| `muse_generate_image` | Tạo 1–4 ảnh với Muse Image 2 và tải ảnh gốc về máy |
+| `muse_generate_video` | Tạo video với Muse Video 2 (4–30s, tuỳ chọn `durationSeconds`, `inputImage`) và tải về máy |
 | `muse_job_status` | Tra tiến độ (`queued \| running \| done \| failed`), câu trả lời và danh sách file |
 | `muse_list_jobs` | Liệt kê các job đã lưu |
 | `muse_download_job` | Tải lại media của một job đã tạo |

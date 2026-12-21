@@ -444,6 +444,7 @@ export class MuseStore {
       ...(request.chatTarget ? { chatTarget: request.chatTarget } : {}),
       ...(request.newThread !== undefined ? { newThread: request.newThread } : {}),
       ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
+      ...(request.durationSeconds !== undefined ? { durationSeconds: request.durationSeconds } : {}),
       ...(request.count !== undefined ? { count: request.count } : {}),
       referenceFiles: [...request.referenceFiles],
       outputDirectory: request.outputDirectory,

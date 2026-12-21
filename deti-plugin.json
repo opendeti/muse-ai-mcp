@@ -1,7 +1,7 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
@@ -39,21 +39,21 @@
   },
   "models": [
     {
-      "id": "muse-video",
-      "label": "Muse Video",
+      "id": "muse-video-2",
+      "label": "Muse Video 2",
       "kinds": ["video"],
-      "seconds": { "min": 10, "max": 10 },
-      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+      "seconds": { "min": 4, "max": 30 },
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
       "keyframe": true,
       "references": 7,
       "speed": "medium",
       "default": true
     },
     {
-      "id": "muse-image",
-      "label": "Muse Image",
+      "id": "muse-image-2",
+      "label": "Muse Image 2",
       "kinds": ["image", "image-edit"],
-      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
       "references": 8,
       "speed": "fast",
       "default": true
@@ -68,6 +68,7 @@
     "reset": "muse_reset_muse",
     "resetBulk": "muse_reset_muse_bulk",
     "args": {
+      "duration": "durationSeconds",
       "keyframe": "inputImage",
       "references": "referenceFiles",
       "jobId": "jobId"

@@ -2,7 +2,11 @@ import path from "node:path";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { ASPECT_RATIO_ENUM } from "../config/constants.js";
+import {
+  ASPECT_RATIO_ENUM,
+  MUSE_VIDEO_MAX_SECONDS,
+  MUSE_VIDEO_MIN_SECONDS,
+} from "../config/constants.js";
 import { toErrorPayload } from "../domain/errors.js";
 import type { JobStatus, MuseJob, PublicJobStatus } from "../domain/types.js";
 import { inferMimeFromPath } from "../infra/media-probe.js";
@@ -158,7 +162,17 @@ export const optionalProxySchema = z
 export const aspectRatioSchema = z
   .enum(ASPECT_RATIO_ENUM)
   .default("auto")
-  .describe("Requested aspect ratio hint (16:9, 9:16, 1:1, 4:3, 3:4, or auto).");
+  .describe("Requested aspect ratio hint (16:9, 9:16, 1:1, 4:3, 3:4, 21:9, or auto).");
+
+export const durationSecondsSchema = z
+  .number()
+  .int()
+  .min(MUSE_VIDEO_MIN_SECONDS)
+  .max(MUSE_VIDEO_MAX_SECONDS)
+  .optional()
+  .describe(
+    `Optional target clip length in seconds for Muse Video 2 (${MUSE_VIDEO_MIN_SECONDS}-${MUSE_VIDEO_MAX_SECONDS}s).`,
+  );
 
 export const outputDirSchema = z
   .string()
