@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { normalizeAspectRatio } from "../../src/config/constants.js";
 import { resolveExtensionDirectory } from "../../src/config/env.js";
 import { BrowserManager } from "../../src/infra/browser-manager.js";
 import { CookieBridge } from "../../src/infra/cookie-bridge.js";
@@ -71,11 +72,41 @@ test("MCP server registers all 20 muse_* tools, multi-account controls, and Deti
 
     const imgTool = listed.tools.find((t) => t.name === "muse_generate_image");
     const vidTool = listed.tools.find((t) => t.name === "muse_generate_video");
-    const imgProps = (imgTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {};
-    const vidProps = (vidTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {};
+    const imgProps = (imgTool?.inputSchema as { properties?: Record<string, { type?: string; enum?: unknown }> })?.properties ?? {};
+    const vidProps = (vidTool?.inputSchema as { properties?: Record<string, { type?: string; enum?: unknown }> })?.properties ?? {};
     assert.equal("model" in imgProps, false);
     assert.equal("model" in vidProps, false);
     assert.equal("durationSeconds" in vidProps, true);
+    assert.equal(imgProps.aspectRatio?.type, "string");
+    assert.equal(imgProps.aspectRatio?.enum, undefined);
+    assert.equal(vidProps.aspectRatio?.type, "string");
+    assert.equal(vidProps.aspectRatio?.enum, undefined);
+
+    assert.equal(normalizeAspectRatio("4:5"), "4:5");
+    assert.equal(normalizeAspectRatio("3:2"), "3:2");
+    assert.equal(normalizeAspectRatio("2:3"), "2:3");
+    assert.equal(normalizeAspectRatio("4:1"), "4:1");
+    assert.equal(normalizeAspectRatio("16x9"), "16:9");
+    assert.equal(normalizeAspectRatio("2.39:1"), "2.39:1");
+    assert.equal(normalizeAspectRatio("portrait"), "9:16");
+    assert.equal(normalizeAspectRatio("landscape"), "16:9");
+    assert.equal(normalizeAspectRatio("square"), "1:1");
+    assert.equal(normalizeAspectRatio("ui-default"), "auto");
+    assert.equal(normalizeAspectRatio("unknown-value"), "auto");
+
+    // Calling muse_generate_image with non-7-enum ratios (e.g. 4:5, 4:1, ui-default) must NOT fail with MCP -32602
+    const nonEnumRatioCall = await client.callTool({
+      name: "muse_generate_image",
+      arguments: {
+        prompt: "Minimalist ceramic vase on stone table",
+        aspectRatio: "4:5",
+        referenceFiles: ["H:/does-not-exist-muse-aspect-ratio-test.png"],
+      },
+    });
+    assert.equal(nonEnumRatioCall.isError, true);
+    const nonEnumText = JSON.stringify(nonEnumRatioCall);
+    assert.equal(nonEnumText.includes("-32602"), false);
+    assert.equal(nonEnumText.includes("Invalid option"), false);
 
     const doctor = await client.callTool({ name: "muse_doctor", arguments: {} });
     assert.equal(doctor.isError, undefined);

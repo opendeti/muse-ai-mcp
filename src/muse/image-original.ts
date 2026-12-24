@@ -29,12 +29,9 @@ export function matchesExpectedOrientation(
   width: number,
   height: number,
 ): boolean {
-  if (!aspectRatio || aspectRatio === "auto") return true;
-  const match = aspectRatio.trim().match(/^(\d+)\s*:\s*(\d+)$/);
-  if (!match) return true;
-  const rw = Number(match[1]);
-  const rh = Number(match[2]);
-  if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) return true;
+  const parsed = parseAspectRatio(aspectRatio);
+  if (!parsed) return true;
+  const { rw, rh } = parsed;
   if (rw > rh) return width > height;
   if (rh > rw) return height > width;
   return Math.abs(width - height) / Math.max(width, height) <= 0.15;
@@ -316,7 +313,7 @@ export async function downloadOriginals(
 
 function parseAspectRatio(aspectRatio: string | undefined): { rw: number; rh: number } | null {
   if (!aspectRatio || aspectRatio === "auto") return null;
-  const match = aspectRatio.trim().match(/^(\d+)\s*:\s*(\d+)$/);
+  const match = aspectRatio.trim().match(/^(\d+(?:\.\d+)?)\s*[:/x×]\s*(\d+(?:\.\d+)?)$/i);
   if (!match) return null;
   const rw = Number(match[1]);
   const rh = Number(match[2]);

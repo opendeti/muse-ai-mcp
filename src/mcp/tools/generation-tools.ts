@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { MAX_MCP_TOOL_CALL_SECONDS } from "../../config/constants.js";
+import { MAX_MCP_TOOL_CALL_SECONDS, normalizeAspectRatio } from "../../config/constants.js";
 import { MuseError } from "../../domain/errors.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "../../domain/paths.js";
 import type { MuseService } from "../../muse/muse-service.js";
@@ -65,7 +65,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             ...(input.accountId ? { accountId: input.accountId } : {}),
             kind: "image",
             prompt: input.prompt,
-            aspectRatio: input.aspectRatio,
+            aspectRatio: normalizeAspectRatio(input.aspectRatio),
             count: input.count,
             referenceFiles: refs,
             outputDirectory,
@@ -136,7 +136,7 @@ export function registerGenerationTools(server: McpServer, muse: MuseService): v
             ...(input.accountId ? { accountId: input.accountId } : {}),
             kind: "video",
             prompt: input.prompt,
-            aspectRatio: input.aspectRatio,
+            aspectRatio: normalizeAspectRatio(input.aspectRatio),
             ...(input.durationSeconds !== undefined ? { durationSeconds: input.durationSeconds } : {}),
             referenceFiles: refs,
             outputDirectory,

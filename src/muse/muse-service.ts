@@ -6,6 +6,7 @@ import {
   MAX_MCP_TOOL_CALL_SECONDS,
   MUSE_VIDEO_MAX_SECONDS,
   MUSE_VIDEO_MIN_SECONDS,
+  normalizeAspectRatio,
 } from "../config/constants.js";
 import { resolveExtensionDirectory, type DataDirSource } from "../config/env.js";
 import { MuseError } from "../domain/errors.js";
@@ -2259,10 +2260,11 @@ export function formatMusePrompt(request: MuseJobRequest): string {
   }
 
   const parts: string[] = [];
+  const normalizedRatio = normalizeAspectRatio(request.aspectRatio);
+  const ratioPart = normalizedRatio !== "auto" ? ` (${normalizedRatio} aspect ratio)` : "";
   if (request.kind === "image") {
     const countPart = request.count && request.count > 1 ? `Generate ${request.count} images` : "Generate an image";
     const modelPart = /\bmuse\s+image\s*2\b/i.test(request.prompt) ? "" : " using Muse Image 2";
-    const ratioPart = request.aspectRatio && request.aspectRatio !== "auto" ? ` (${request.aspectRatio} aspect ratio)` : "";
     parts.push(`${countPart}${modelPart}${ratioPart}: ${request.prompt}`);
   } else {
     const clampedDuration =
@@ -2271,7 +2273,6 @@ export function formatMusePrompt(request: MuseJobRequest): string {
         : undefined;
     const durationPart = clampedDuration !== undefined ? `${clampedDuration}-second ` : "";
     const modelPart = /\bmuse\s+video\s*2\b/i.test(request.prompt) ? "" : " using Muse Video 2";
-    const ratioPart = request.aspectRatio && request.aspectRatio !== "auto" ? ` (${request.aspectRatio} aspect ratio)` : "";
     parts.push(`Generate a ${durationPart}video${modelPart}${ratioPart}: ${request.prompt}`);
   }
   return parts.join(" ");

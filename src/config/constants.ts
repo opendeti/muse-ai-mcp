@@ -33,7 +33,65 @@ export const MUSE_COOKIE_DOMAINS = ["muse.ai", "meta.ai", "meta.com", "facebook.
 export const MUSE_VIDEO_MIN_SECONDS = 4;
 export const MUSE_VIDEO_MAX_SECONDS = 30;
 
-export const ASPECT_RATIO_ENUM = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "auto"] as const;
+export const ASPECT_RATIO_ENUM = [
+  "16:9",
+  "9:16",
+  "1:1",
+  "4:3",
+  "3:4",
+  "3:2",
+  "2:3",
+  "5:4",
+  "4:5",
+  "21:9",
+  "4:1",
+  "1:4",
+  "8:1",
+  "1:8",
+  "auto",
+] as const;
+
+const ASPECT_RATIO_ALIASES: Readonly<Record<string, string>> = {
+  auto: "auto",
+  default: "auto",
+  "ui-default": "auto",
+  original: "auto",
+  landscape: "16:9",
+  horizontal: "16:9",
+  wide: "16:9",
+  widescreen: "16:9",
+  portrait: "9:16",
+  vertical: "9:16",
+  tall: "9:16",
+  reel: "9:16",
+  reels: "9:16",
+  story: "9:16",
+  shorts: "9:16",
+  tiktok: "9:16",
+  square: "1:1",
+  ultrawide: "21:9",
+  cinema: "21:9",
+  cinematic: "21:9",
+};
+
+/**
+ * Normalize caller-supplied aspect ratios (including Google Flow ratios like 3:2, 2:3, 4:5, 5:4,
+ * 4:1, 1:4, 8:1, 1:8, ui-default, aliases like landscape/portrait/square, or custom W:H values)
+ * without rejecting valid ratios with MCP -32602 validation errors.
+ */
+export function normalizeAspectRatio(raw?: string | null): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return "auto";
+  const alias = ASPECT_RATIO_ALIASES[cleaned];
+  if (alias) return alias;
+  const match = cleaned.match(/^(\d+(?:\.\d+)?)\s*[:/x×]\s*(\d+(?:\.\d+)?)$/);
+  if (!match) return "auto";
+  const rw = Number(match[1]);
+  const rh = Number(match[2]);
+  if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) return "auto";
+  if (Number.isInteger(rw) && Number.isInteger(rh)) return `${rw}:${rh}`;
+  return `${match[1]}:${match[2]}`;
+}
 
 export const MEDIA_MIME_TO_EXT: Readonly<Record<string, string>> = {
   "video/mp4": ".mp4",

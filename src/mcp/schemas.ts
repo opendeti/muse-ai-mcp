@@ -3,7 +3,6 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
-  ASPECT_RATIO_ENUM,
   MUSE_VIDEO_MAX_SECONDS,
   MUSE_VIDEO_MIN_SECONDS,
 } from "../config/constants.js";
@@ -160,9 +159,12 @@ export const optionalProxySchema = z
   );
 
 export const aspectRatioSchema = z
-  .enum(ASPECT_RATIO_ENUM)
+  .string()
+  .max(32)
   .default("auto")
-  .describe("Requested aspect ratio hint (16:9, 9:16, 1:1, 4:3, 3:4, 21:9, or auto).");
+  .describe(
+    "Requested aspect ratio hint (e.g. 16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 5:4, 4:5, 21:9, 4:1, 1:4, 8:1, 1:8, custom W:H, or auto).",
+  );
 
 export const durationSecondsSchema = z
   .number()

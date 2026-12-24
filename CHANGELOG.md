@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Fix: accept all standard, Google Flow, and custom `W:H` aspect ratios (`3:2`, `2:3`, `5:4`, `4:5`, `4:1`, `1:4`, `8:1`, `1:8`, decimal ratios, `16x9`/`16/9`, aliases such as `portrait`/`landscape`/`square`/`ui-default`, with safe fallback to `auto`) in `muse_generate_image` and `muse_generate_video`, eliminating `MCP error -32602` validation failures on `aspectRatio`.
+
 ## 1.0.8
 
 - Feat: add bulk account export & import (`muse_export_accounts`, `muse_import_accounts`, and CLI `account export` / `account import`) using the portable `deti-muse-accounts.v1` JSON/JSONL/TXT format with cookies (staged `pending-cookies` or parallel Chromium profile extraction), `proxy`, `videoProxy`, `label`, `skipExisting`, `overwrite`, and `dryRun`.

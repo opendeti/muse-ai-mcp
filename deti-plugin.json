@@ -1,7 +1,7 @@
 {
   "id": "muse-ai",
   "server": "deti/muse-ai-mcp",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "title": {
     "vi": "Muse AI",
     "en": "Muse AI"
@@ -43,7 +43,7 @@
       "label": "Muse Video 2",
       "kinds": ["video"],
       "seconds": { "min": 4, "max": 30 },
-      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9"],
       "keyframe": true,
       "references": 7,
       "speed": "medium",
@@ -53,7 +53,7 @@
       "id": "muse-image-2",
       "label": "Muse Image 2",
       "kinds": ["image", "image-edit"],
-      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+      "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9", "4:1", "1:4", "8:1", "1:8"],
       "references": 8,
       "speed": "fast",
       "default": true
