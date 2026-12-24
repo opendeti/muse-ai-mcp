@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8
+
+- Feat: add bulk account export & import (`muse_export_accounts`, `muse_import_accounts`, and CLI `account export` / `account import`) using the portable `deti-muse-accounts.v1` JSON/JSONL/TXT format with cookies (staged `pending-cookies` or parallel Chromium profile extraction), `proxy`, `videoProxy`, `label`, `skipExisting`, `overwrite`, and `dryRun`.
+- Fix: fail fast after 45s when a job stays stuck on `/thread/new` with no thread UUID and no reply (after a one-time sidebar thread recovery lookup), preventing 6–7 minute blind timeout waits.
+- Fix: expand `isVideoRegionRefusal` and `classifyPendingClipReply` to catch newer Muse AI region blocks (`returned unavailable ... country/region`, `video_not_available`, `region-availability block/restriction`, VN variants) and no-output replies (`didn't generate`, `no MP4 was produced`, `chưa ra được video`) even when preceded by `"Generating..."`.
+- Feat: strictly exclude limited/exhausted accounts on auto-selection, auto-reactivate accounts when temporary or weekly reset times pass, and smoothly rotate across healthy connected accounts.
+
 ## 1.0.7
 
 - Feat: read the full Muse AI **Usage / Mức sử dụng** panel (both English and Vietnamese) via Next.js RSC `subscription` payload and Settings DOM fallback (`weeklyLimit` % used + reset date, `temporaryLimit`, `weeklyVideoLimit` keeping images usable, and `totalTokens` additional token balance).

@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { MuseStore } from "../../src/infra/store.js";
 import {
+  buildRuntimeMuseQuotaLimit,
   extractInviteFromPayload,
   extractQuotaFromMuseRsc,
   extractQuotaFromPayload,
+  isMuseAccountLimitedForKind,
   mergeMuseQuota,
+  normalizeResetAtIso,
   parseQuotaFromText,
+  parseResetAtToMs,
+  reactivateExpiredMuseQuota,
 } from "../../src/muse/quota-parser.js";
 
 describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", () => {
@@ -59,7 +68,7 @@ describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", (
     assert.equal(q.weeklyLimit?.percentUsed, 85);
     assert.equal(q.weeklyLimit?.status, "low");
     assert.equal(q.temporaryLimit?.status, "exhausted");
-    assert.equal(q.temporaryLimit?.resetAt, "2h 15m");
+    assert.equal(q.temporaryLimit?.resetAt, new Date(1_700_000_000_000 + (2 * 60 + 15) * 60_000).toISOString());
     assert.equal(q.totalTokens?.remaining, 500_000_000);
     assert.equal(q.totalTokens?.total, 1_000_000_000);
     assert.equal(q.totalTokens?.used, 500_000_000);
@@ -112,9 +121,9 @@ describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", (
     assert.equal(q.source, "dom");
     assert.equal(q.status, "available");
     assert.equal(q.weeklyLimit?.percentUsed, 67);
-    assert.equal(q.weeklyLimit?.resetAt, "Dec 28");
+    assert.equal(q.weeklyLimit?.resetAt, "2023-12-28T00:00:00.000Z");
     assert.equal(q.temporaryLimit?.percentUsed, 40);
-    assert.equal(q.temporaryLimit?.resetAt, "3h");
+    assert.equal(q.temporaryLimit?.resetAt, new Date(1_700_000_000_000 + 3 * 3_600_000).toISOString());
     assert.equal(q.totalTokens?.remaining, 1_000_000_000);
     assert.equal(q.totalTokens?.total, 1_000_000_000);
   });
@@ -152,7 +161,7 @@ describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", (
     assert.equal(fromDom.status, "available");
     assert.equal(fromDom.plan, "Free plan");
     assert.equal(fromDom.weeklyLimit?.percentUsed, 63);
-    assert.equal(fromDom.weeklyLimit?.resetAt, "28 thg 12");
+    assert.equal(fromDom.weeklyLimit?.resetAt, "2023-12-28T00:00:00.000Z");
     assert.equal(fromDom.totalTokens?.remaining, 1_000_000_000);
     assert.equal(fromDom.totalTokens?.total, 1_000_000_000);
     assert.equal(fromDom.totalTokens?.percentUsed, 0);
@@ -222,5 +231,94 @@ describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", (
     assert.equal(inv.hasRedeemedInviteCode, true);
     assert.equal(inv.inviteLink, "https://muse.ai/join");
     assert.equal(extractInviteFromPayload({ invite_state: "EXHAUSTED", code: "" }), null);
+  });
+
+  it("normalizes EN/VI relative durations, UTC clocks, and month-day dates into ISO timestamps and reactivates expired limits", () => {
+    const ref = Date.parse("2026-12-24T10:00:00.000Z");
+    assert.equal(normalizeResetAtIso("2h 15m", ref), "2026-12-24T12:15:00.000Z");
+    assert.equal(normalizeResetAtIso("sau 45 phút", ref), "2026-12-24T10:45:00.000Z");
+    assert.equal(normalizeResetAtIso("1 ngày 2 giờ", ref), "2026-12-25T12:00:00.000Z");
+    assert.equal(normalizeResetAtIso("00:00 UTC", ref), "2026-12-25T00:00:00.000Z");
+    assert.equal(normalizeResetAtIso("Dec 28", ref), "2026-12-28T00:00:00.000Z");
+    assert.equal(normalizeResetAtIso("28 thg 12", ref), "2026-12-28T00:00:00.000Z");
+    // Year rollover when checked in late December and reset is in January.
+    assert.equal(normalizeResetAtIso("Jan 3", ref), "2027-01-03T00:00:00.000Z");
+    assert.equal(parseResetAtToMs("28/12", ref), Date.parse("2026-12-28T00:00:00.000Z"));
+
+    // Runtime temporary limit without explicit time receives a 30m default ISO reset and auto-reactivates after expiry.
+    const runtimeTemp = buildRuntimeMuseQuotaLimit(null, "Temporary limit reached. Please try again later.", "image", ref);
+    assert.equal(runtimeTemp.temporaryLimit?.status, "exhausted");
+    assert.equal(runtimeTemp.temporaryLimit?.resetAt, new Date(ref + 30 * 60_000).toISOString());
+    assert.equal(isMuseAccountLimitedForKind(runtimeTemp, "image", ref + 60_000), true);
+    assert.equal(isMuseAccountLimitedForKind(runtimeTemp, "image", ref + 31 * 60_000), false);
+
+    const reactivated = reactivateExpiredMuseQuota(runtimeTemp, ref + 31 * 60_000);
+    assert.equal(reactivated.reactivated, true);
+    assert.equal(reactivated.quota?.status, "available");
+    assert.equal(reactivated.quota?.temporaryLimit, null);
+  });
+
+  it("strictly excludes limited accounts, auto-reactivates on expiry, and smoothly rotates healthy accounts in MuseStore", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "muse-rotate-"));
+    try {
+      const store = new MuseStore(dir);
+      await store.initialize();
+      await store.ensureAccount("acc-a", "Acc A");
+      await store.ensureAccount("acc-b", "Acc B");
+      await store.ensureAccount("acc-c", "Acc C");
+      await store.markAccountStatus("acc-a", "connected", { makeDefault: true });
+      await store.markAccountStatus("acc-b", "connected");
+      await store.markAccountStatus("acc-c", "connected");
+
+      const baseNow = Date.parse("2026-12-24T12:00:00.000Z");
+      const futureShort = new Date(baseNow + 10 * 60_000).toISOString();
+      const futureWeek = new Date(baseNow + 5 * 86_400_000).toISOString();
+
+      // acc-a is default but has temporary limit; acc-b has 20% weekly; acc-c has 5% weekly + weekly video cap.
+      await store.setAccountQuota("acc-a", {
+        remaining: 1_000_000_000, total: 1_000_000_000, used: 0, unit: "tokens", checkedAt: baseNow,
+        status: "exhausted", source: "runtime_limit", resetAt: futureShort,
+        temporaryLimit: { label: "Temporary limit", percentUsed: 100, remaining: 0, total: 100, used: 100, unit: "%", resetAt: futureShort, status: "exhausted" },
+      }, baseNow);
+      await store.setAccountQuota("acc-b", {
+        remaining: 1_000_000_000, total: 1_000_000_000, used: 0, unit: "tokens", checkedAt: baseNow,
+        status: "available", source: "api",
+        weeklyLimit: { label: "Weekly limit", percentUsed: 20, remaining: 80, total: 100, used: 20, unit: "%", resetAt: futureWeek, status: "available" },
+      }, baseNow);
+      await store.setAccountQuota("acc-c", {
+        remaining: 1_000_000_000, total: 1_000_000_000, used: 0, unit: "tokens", checkedAt: baseNow,
+        status: "available", source: "api",
+        weeklyLimit: { label: "Weekly limit", percentUsed: 5, remaining: 95, total: 100, used: 5, unit: "%", resetAt: futureWeek, status: "available" },
+        weeklyVideoLimit: { label: "Weekly video limit", percentUsed: 100, remaining: 0, total: 100, used: 100, unit: "%", resetAt: futureWeek, status: "exhausted" },
+      }, baseNow);
+
+      // Image auto-selection skips acc-a (temp limit), starts with lowest weekly usage (acc-c 5%), then smoothly rotates to acc-b (20%) and back to acc-c.
+      const img1 = await store.selectConnectedAccount({ accountId: "auto", now: baseNow });
+      const img2 = await store.selectConnectedAccount({ accountId: "auto", now: baseNow });
+      const img3 = await store.selectConnectedAccount({ accountId: "auto", now: baseNow });
+      assert.deepEqual([img1.id, img2.id, img3.id], ["acc-c", "acc-b", "acc-c"]);
+
+      // Video auto-selection skips BOTH acc-a (temp limit) and acc-c (weekly video limit), picking only acc-b.
+      const vid1 = await store.selectConnectedAccount({ accountId: "auto", forVideo: true, now: baseNow });
+      assert.equal(vid1.id, "acc-b");
+
+      // After acc-a's temporary limit expires, acc-a auto-reactivates and joins the rotation!
+      const afterReset = baseNow + 11 * 60_000;
+      const pickedAfterReset = await store.selectConnectedAccount({ accountId: "auto", now: afterReset });
+      assert.equal(pickedAfterReset.id, "acc-a");
+      const persistedA = (await store.listAccounts()).accounts.find((a) => a.id === "acc-a")!;
+      assert.equal(persistedA.quota?.status, "available");
+      assert.equal(persistedA.quota?.temporaryLimit, null);
+
+      // When ALL accounts are limited for video, selectConnectedAccount throws quota_exceeded instead of picking a limited account.
+      await store.recordRuntimeQuotaLimit("acc-a", "Weekly video generation limit reached", "video", afterReset);
+      await store.recordRuntimeQuotaLimit("acc-b", "Weekly video generation limit reached", "video", afterReset);
+      await assert.rejects(
+        () => store.selectConnectedAccount({ accountId: "auto", forVideo: true, now: afterReset + 1_000 }),
+        (err: unknown) => err instanceof Error && /reached their video limit/i.test(err.message),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

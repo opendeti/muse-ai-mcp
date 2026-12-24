@@ -516,3 +516,62 @@ export const accountAttachOutputSchema = z.object({
   accountId: z.string(),
   status: z.enum(["connected", "connecting"]),
 });
+
+export const transferredCookieSchema = z.object({
+  name: z.string(),
+  value: z.string(),
+  domain: z.string(),
+  path: z.string().optional(),
+  hostOnly: z.boolean().optional(),
+  secure: z.boolean().optional(),
+  httpOnly: z.boolean().optional(),
+  sameSite: z.enum(["no_restriction", "lax", "strict", "unspecified"]).optional(),
+  expirationDate: z.number().optional(),
+});
+
+export const accountExportEntrySchema = z.object({
+  accountId: z.string(),
+  label: z.string(),
+  enabled: z.boolean(),
+  status: z.string(),
+  browserMode: z.string(),
+  proxy: z.string().optional(),
+  videoProxy: z.string().optional(),
+  gpmProfile: z.string().optional(),
+  cdpUrl: z.string().optional(),
+  viewerId: z.string().optional(),
+  inviteCode: z.string().optional(),
+  lastVerifiedAt: z.string().optional(),
+  cookies: z.array(transferredCookieSchema).optional(),
+});
+
+export const accountsExportOutputSchema = z.object({
+  format: z.enum(["json", "jsonl", "txt"]),
+  outputPath: z.string().optional(),
+  total: z.number().int().nonnegative(),
+  cookiesExported: z.number().int().nonnegative(),
+  cookiesMissing: z.number().int().nonnegative(),
+  accountIds: z.array(z.string()),
+  accounts: z.array(accountExportEntrySchema).optional(),
+  message: z.string(),
+});
+
+export const accountsImportOutputSchema = z.object({
+  total: z.number().int().nonnegative(),
+  added: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  dryRun: z.boolean(),
+  results: z.array(
+    z.object({
+      index: z.number().int().nonnegative(),
+      accountId: z.string().optional(),
+      label: z.string().optional(),
+      action: z.enum(["added", "updated", "skipped", "failed"]),
+      cookieCount: z.number().int().nonnegative().optional(),
+      error: z.string().optional(),
+    }),
+  ),
+  message: z.string(),
+});

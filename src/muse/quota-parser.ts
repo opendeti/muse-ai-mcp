@@ -125,8 +125,152 @@ const WEEKLY_LIMIT_RE = /\b(?:weekly|7[\s-]?day|week|hang\s*tuan|tuan)\b/i;
 const WEEKLY_VIDEO_LIMIT_RE =
   /\b(?:weekly\s+video(?:\s+generation)?\s+limit|video(?:\s+generation)?\s+limit\s+for\s+the\s+last\s+7\s*days?|reached\s+(?:your|the)\s+weekly\s+video|gioi\s*han\s*(?:tao\s*)?video\s*(?:hang\s*)?tuan|gioi\s*han\s*video\s*7\s*ngay|het\s*luot\s*(?:tao\s*)?video\s*(?:trong\s*)?tuan)\b/i;
 
+/** Default fallback cooldown when a temporary/burst limit omits an explicit reset time (30 minutes). */
+export const DEFAULT_TEMPORARY_LIMIT_COOLDOWN_MS = 30 * 60_000;
+/** Default fallback window when a daily limit omits an explicit reset time (24 hours). */
+export const DEFAULT_DAILY_LIMIT_COOLDOWN_MS = 24 * 60 * 60_000;
+/** Default fallback window when a weekly / weekly-video limit omits an explicit reset time (7 days). */
+export const DEFAULT_WEEKLY_LIMIT_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
+
+const EN_MONTHS: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
 function foldAscii(text: string): string {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0110\u0111]/g, "d");
+}
+
+function resolveCalendarDateUtcMs(month: number, day: number, explicitYear: number | null, refMs: number): number | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const refDate = new Date(refMs);
+  const year = explicitYear ?? refDate.getUTCFullYear();
+  let ms = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  if (!Number.isFinite(ms)) return null;
+  if (explicitYear === null && ms < refMs - 30 * 86_400_000) {
+    ms = Date.UTC(year + 1, month - 1, day, 0, 0, 0, 0);
+  }
+  return ms;
+}
+
+/**
+ * Parse ANY reset-time representation into UTC epoch ms:
+ * ISO-8601, numeric epoch (s/ms), relative EN/VI durations ("2h 15m", "45 phut"),
+ * UTC clock ("00:00 UTC"), and EN/VI month-day dates ("Dec 28", "28 thg 12", "28/12").
+ */
+export function parseResetAtToMs(raw: string | number | null | undefined, referenceNow = Date.now()): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 1_000_000_000) return null;
+    return raw > 1_000_000_000_000 ? Math.round(raw) : Math.round(raw * 1000);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return n > 1_000_000_000_000 ? n : n * 1000;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(trimmed)) {
+    const isoCandidate = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00:00.000Z` : trimmed;
+    const ms = Date.parse(isoCandidate);
+    if (Number.isFinite(ms)) return ms;
+  }
+
+  const ascii = foldAscii(trimmed).toLowerCase();
+
+  const relUnitRe =
+    /(\d+(?:[.,]\d+)?)\s*(days?|d|ngay|hours?|hrs?|hr|h|gio|minutes?|mins?|min|m|phut|seconds?|secs?|sec|s|giay)\b/gi;
+  let relMs = 0;
+  let matchedRel = false;
+  if (!/\b(?:thg|thang)\b/i.test(ascii) && !/^\d{1,2}\/\d{1,2}/.test(ascii) && !Object.keys(EN_MONTHS).some((m) => new RegExp(`\\b${m}\\b`).test(ascii))) {
+    for (const match of ascii.matchAll(relUnitRe)) {
+      const val = Number(match[1]!.replace(",", "."));
+      const unit = match[2]!;
+      if (!Number.isFinite(val) || val < 0) continue;
+      matchedRel = true;
+      if (unit === "d" || unit.startsWith("day") || unit === "ngay") relMs += val * 86_400_000;
+      else if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour") || unit === "gio") relMs += val * 3_600_000;
+      else if (unit === "m" || unit.startsWith("min") || unit === "phut") relMs += val * 60_000;
+      else if (unit === "s" || unit.startsWith("sec") || unit === "giay") relMs += val * 1_000;
+    }
+  }
+  if (matchedRel && relMs > 0) {
+    return Math.round(referenceNow + relMs);
+  }
+
+  const utcClock = ascii.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*utc\b/i);
+  if (utcClock) {
+    const hh = Number(utcClock[1]);
+    const mm = Number(utcClock[2]);
+    const ss = utcClock[3] ? Number(utcClock[3]) : 0;
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) {
+      const ref = new Date(referenceNow);
+      let ms = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate(), hh, mm, ss, 0);
+      if (ms <= referenceNow) ms += 86_400_000;
+      return ms;
+    }
+  }
+
+  const viMonth = ascii.match(/\b(\d{1,2})\s*(?:thg|thang)\s*(\d{1,2})(?:[\s,/-]+(\d{4}))?\b/i);
+  if (viMonth) {
+    const ms = resolveCalendarDateUtcMs(Number(viMonth[2]), Number(viMonth[1]), viMonth[3] ? Number(viMonth[3]) : null, referenceNow);
+    if (ms !== null) return ms;
+  }
+
+  const slashDate = ascii.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?\b/);
+  if (slashDate) {
+    const first = Number(slashDate[1]);
+    const second = Number(slashDate[2]);
+    const day = second > 12 ? second : first;
+    const month = second > 12 ? first : second;
+    const ms = resolveCalendarDateUtcMs(month, day, slashDate[3] ? Number(slashDate[3]) : null, referenceNow);
+    if (ms !== null) return ms;
+  }
+
+  const enMonthDay = ascii.match(/\b([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?(?:[\s,]+(\d{4}))?\b/i);
+  if (enMonthDay && EN_MONTHS[enMonthDay[1]!]) {
+    const ms = resolveCalendarDateUtcMs(EN_MONTHS[enMonthDay[1]!]!, Number(enMonthDay[2]), enMonthDay[3] ? Number(enMonthDay[3]) : null, referenceNow);
+    if (ms !== null) return ms;
+  }
+  const enDayMonth = ascii.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})(?:[\s,]+(\d{4}))?\b/i);
+  if (enDayMonth && EN_MONTHS[enDayMonth[2]!]) {
+    const ms = resolveCalendarDateUtcMs(EN_MONTHS[enDayMonth[2]!]!, Number(enDayMonth[1]), enDayMonth[3] ? Number(enDayMonth[3]) : null, referenceNow);
+    if (ms !== null) return ms;
+  }
+
+  if (/\b20\d{2}\b/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+
+  return null;
+}
+
+/** Normalize any raw reset-time string/epoch into a canonical UTC ISO-8601 timestamp (or null if unparseable). */
+export function normalizeResetAtIso(
+  raw: string | number | null | undefined,
+  referenceNow = Date.now(),
+): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed) && Number.isFinite(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+  const ms = parseResetAtToMs(raw, referenceNow);
+  return ms !== null ? new Date(ms).toISOString() : null;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -138,11 +282,13 @@ function toFiniteNumber(value: unknown): number | null {
   return null;
 }
 
-function toResetIso(value: unknown): string | null {
-  if (typeof value === "string" && value.trim()) return value.trim().slice(0, 80);
-  if (typeof value === "number" && Number.isFinite(value) && value > 1_000_000_000) {
-    const ms = value > 1_000_000_000_000 ? value : value * 1000;
-    return new Date(ms).toISOString();
+function toResetIso(value: unknown, referenceNow = Date.now()): string | null {
+  if (typeof value === "number") {
+    return normalizeResetAtIso(value, referenceNow);
+  }
+  if (typeof value === "string" && value.trim()) {
+    const trimmed = value.trim().slice(0, 80);
+    return normalizeResetAtIso(trimmed, referenceNow) ?? trimmed;
   }
   return null;
 }
@@ -309,6 +455,7 @@ function parseLimitBucketObject(
   node: Record<string, unknown>,
   defaultLabel: string,
   subtitleHint?: string | null,
+  referenceNow = Date.now(),
 ): MuseLimitBucket | null {
   const percentUsed =
     toFiniteNumber(node.percentUsed ?? node.percent_used ?? node.usedPercent ?? node.used_percent) ??
@@ -316,7 +463,7 @@ function parseLimitBucketObject(
   const remaining = toFiniteNumber(node.remaining ?? node.balance ?? node.left);
   const total = toFiniteNumber(node.total ?? node.limit ?? node.cap);
   const used = toFiniteNumber(node.used ?? node.consumed);
-  const resetAt = toResetIso(node.resetsAt ?? node.resets_at ?? node.resetAt ?? node.reset_at);
+  const resetAt = toResetIso(node.resetsAt ?? node.resets_at ?? node.resetAt ?? node.reset_at, referenceNow);
   const quotaStatusRaw = typeof node.quotaStatus === "string" ? node.quotaStatus : typeof node.status === "string" ? node.status : null;
   const stateRaw = typeof node.state === "string" ? node.state : null;
   const rawText =
@@ -471,15 +618,15 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
     | Record<string, unknown>
     | undefined;
   if (nestedTemp && typeof nestedTemp === "object") {
-    temporaryLimit = parseLimitBucketObject(nestedTemp, "Temporary limit");
+    temporaryLimit = parseLimitBucketObject(nestedTemp, "Temporary limit", undefined, now);
   }
   const nestedWeekly = (sub.weeklyLimit ?? sub.weeklyUsage) as Record<string, unknown> | undefined;
   if (nestedWeekly && typeof nestedWeekly === "object") {
-    weeklyLimit = parseLimitBucketObject(nestedWeekly, "Weekly limit", statusSubtitle);
+    weeklyLimit = parseLimitBucketObject(nestedWeekly, "Weekly limit", statusSubtitle, now);
   }
   const nestedVideo = (sub.weeklyVideoLimit ?? sub.videoLimit ?? sub.videoUsage) as Record<string, unknown> | undefined;
   if (nestedVideo && typeof nestedVideo === "object") {
-    weeklyVideoLimit = parseLimitBucketObject(nestedVideo, "Weekly video limit");
+    weeklyVideoLimit = parseLimitBucketObject(nestedVideo, "Weekly video limit", undefined, now);
   }
 
   if (usage) {
@@ -487,6 +634,7 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
       { ...usage, valueLabel: usageRowValueLabel ?? undefined },
       usageRowLabel ?? "Plan usage",
       statusSubtitle,
+      now,
     );
     if (primaryBucket) {
       const hintText = `${statusSubtitle ?? ""} ${usageRowLabel ?? ""} ${String(usage.state ?? "")} ${String(usage.quotaStatus ?? "")}`;
@@ -505,7 +653,8 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
     const foldedFooter = foldAscii(usageRowFooter);
     if (!temporaryLimit && TEMPORARY_LIMIT_RE.test(foldedFooter)) {
       const pct = parsePercentFromLabel(usageRowFooter);
-      const rst = formatShortReset(null, usageRowFooter);
+      const rawRst = formatShortReset(null, usageRowFooter);
+      const rst = rawRst ? (normalizeResetAtIso(rawRst, now) ?? rawRst) : null;
       temporaryLimit = {
         label: "Temporary limit",
         percentUsed: pct,
@@ -520,6 +669,7 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
         rawText: usageRowFooter,
       };
     } else if (!weeklyVideoLimit && WEEKLY_VIDEO_LIMIT_RE.test(foldedFooter)) {
+      const rawVidRst = formatShortReset(null, usageRowFooter);
       weeklyVideoLimit = {
         label: "Weekly video limit",
         percentUsed: 100,
@@ -527,7 +677,7 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
         total: 100,
         used: 100,
         unit: "%",
-        resetAt: formatShortReset(null, usageRowFooter) ?? weeklyLimit?.resetAt ?? null,
+        resetAt: (rawVidRst ? normalizeResetAtIso(rawVidRst, now) ?? rawVidRst : null) ?? weeklyLimit?.resetAt ?? null,
         status: "exhausted",
         rawText: usageRowFooter,
       };
@@ -555,12 +705,14 @@ export function extractQuotaFromMuseSubscription(sub: Record<string, unknown>, n
     totalTokens?.remaining !== null && totalTokens?.remaining !== undefined
       ? totalTokens.unit ?? "tokens"
       : weeklyLimit?.unit ?? temporaryLimit?.unit ?? "%";
+  const subtitleResetRaw = formatShortReset(null, statusSubtitle);
+  const tempReset = temporaryLimit?.status === "exhausted" ? (temporaryLimit.resetAt ?? null) : null;
   const resetAt =
-    (temporaryLimit?.status === "exhausted" ? temporaryLimit.resetAt ?? null : null) ??
+    tempReset ??
     weeklyLimit?.resetAt ??
     temporaryLimit?.resetAt ??
     weeklyVideoLimit?.resetAt ??
-    formatShortReset(null, statusSubtitle);
+    (subtitleResetRaw ? normalizeResetAtIso(subtitleResetRaw, now) ?? subtitleResetRaw : null);
 
   return {
     remaining,
@@ -735,7 +887,8 @@ function parseMuseSettingsUsageText(clean: string, ascii: string, now: number): 
   if (weeklyMatch) {
     const pctStr = weeklyMatch[2] ?? weeklyMatch[3]!;
     const percentUsed = Number(pctStr.replace(",", "."));
-    const resetAt = weeklyMatch[1]?.trim() || null;
+    const rawReset = weeklyMatch[1]?.trim() || null;
+    const resetAt = rawReset ? (normalizeResetAtIso(rawReset, now) ?? rawReset) : null;
     const status = classifyPercentStatus(percentUsed);
     weeklyLimit = {
       label: "Weekly limit",
@@ -757,7 +910,8 @@ function parseMuseSettingsUsageText(clean: string, ascii: string, now: number): 
   if (tempPctMatch) {
     const pctStr = tempPctMatch[2] ?? tempPctMatch[3]!;
     const percentUsed = Number(pctStr.replace(",", "."));
-    const resetAt = tempPctMatch[1]?.trim() || null;
+    const rawReset = tempPctMatch[1]?.trim() || null;
+    const resetAt = rawReset ? (normalizeResetAtIso(rawReset, now) ?? rawReset) : null;
     temporaryLimit = {
       label: "Temporary limit",
       percentUsed,
@@ -774,7 +928,8 @@ function parseMuseSettingsUsageText(clean: string, ascii: string, now: number): 
       /(?:temporary\s+limit|temporarily\s+limited|rate\s+limit(?:ed)?|short[\s-]?term\s+limit|cooldown|gioi\s+han\s+tam\s+thoi|tam\s+thoi\s+bi\s+gioi\s+han)[^.\n]{0,100}/i,
     );
     if (tempBannerMatch) {
-      const rst = formatShortReset(null, tempBannerMatch[0]);
+      const rawRst = formatShortReset(null, tempBannerMatch[0]);
+      const rst = rawRst ? (normalizeResetAtIso(rawRst, now) ?? rawRst) : null;
       temporaryLimit = {
         label: "Temporary limit",
         percentUsed: 100,
@@ -792,7 +947,8 @@ function parseMuseSettingsUsageText(clean: string, ascii: string, now: number): 
   // Weekly video generation limit (video-only; image generation remains available).
   const videoWeeklyMatch = ascii.match(WEEKLY_VIDEO_LIMIT_RE);
   if (videoWeeklyMatch) {
-    const rst = formatShortReset(null, ascii) ?? weeklyLimit?.resetAt ?? null;
+    const rawRst = formatShortReset(null, ascii);
+    const rst = (rawRst ? normalizeResetAtIso(rawRst, now) ?? rawRst : null) ?? weeklyLimit?.resetAt ?? null;
     weeklyVideoLimit = {
       label: "Weekly video limit",
       percentUsed: 100,
@@ -869,8 +1025,9 @@ function parseMuseSettingsUsageText(clean: string, ascii: string, now: number): 
       : weeklyLimit || temporaryLimit
         ? "%"
         : "credits";
+  const tempReset = temporaryLimit?.status === "exhausted" ? (temporaryLimit.resetAt ?? null) : null;
   const resetAt =
-    (temporaryLimit?.status === "exhausted" ? temporaryLimit.resetAt ?? null : null) ??
+    tempReset ??
     weeklyLimit?.resetAt ??
     temporaryLimit?.resetAt ??
     weeklyVideoLimit?.resetAt ??
@@ -934,8 +1091,9 @@ export function mergeMuseQuota(primary: MuseQuotaInfo, secondary: MuseQuotaInfo 
       ? totalTokens.used ?? null
       : primary.used ?? weeklyLimit?.used ?? temporaryLimit?.used ?? null;
   const unit = totalTokens?.remaining !== null && totalTokens?.remaining !== undefined ? "tokens" : primary.unit ?? "%";
+  const tempReset = temporaryLimit?.status === "exhausted" ? (temporaryLimit.resetAt ?? null) : null;
   const resetAt =
-    (temporaryLimit?.status === "exhausted" ? temporaryLimit.resetAt ?? null : null) ??
+    tempReset ??
     primary.resetAt ??
     weeklyLimit?.resetAt ??
     temporaryLimit?.resetAt ??
@@ -977,7 +1135,8 @@ export function parseQuotaFromText(text: string, now = Date.now()): MuseQuotaInf
   const structured = parseMuseSettingsUsageText(clean, ascii, now);
   if (structured) return structured;
 
-  const resetAt = formatShortReset(null, clean);
+  const rawResetAt = formatShortReset(null, clean);
+  const resetAt = rawResetAt ? (normalizeResetAtIso(rawResetAt, now) ?? rawResetAt) : null;
   const planMatch = ascii.match(/\b(Free|Plus|Pro|Ultra|Max|Team|Enterprise)\s+plan\b/i);
   const plan = planMatch ? planMatch[1]! : null;
 
@@ -1048,4 +1207,365 @@ export function parseQuotaFromText(text: string, now = Date.now()): MuseQuotaInf
   }
 
   return null;
+}
+
+/** Return true when a limit bucket is exhausted and its reset time has NOT elapsed yet. */
+export function isMuseBucketLimited(
+  bucket: Pick<MuseLimitBucket, "status" | "resetAt"> | null | undefined,
+  now = Date.now(),
+  fallbackRefMs = now,
+): boolean {
+  if (bucket?.status !== "exhausted") return false;
+  if (bucket.resetAt) {
+    const resetMs = parseResetAtToMs(bucket.resetAt, fallbackRefMs);
+    if (resetMs !== null && resetMs <= now) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when an account's stored quota blocks `kind` ("image" | "video"):
+ * - temporaryLimit blocks both image & video until resetAt passes.
+ * - weeklyVideoLimit blocks ONLY video (image generation remains eligible).
+ * - weeklyLimit blocks when additional tokens are 0/absent until resetAt passes.
+ * - top-level exhausted blocks until resetAt passes (except legacy video-only runtime limit for images).
+ */
+export function isMuseAccountLimitedForKind(
+  quota: MuseQuotaInfo | null | undefined,
+  kind: "image" | "video" = "image",
+  now = Date.now(),
+): boolean {
+  if (!quota) return false;
+  const refMs = typeof quota.checkedAt === "number" && Number.isFinite(quota.checkedAt) ? quota.checkedAt : now;
+  if (isMuseBucketLimited(quota.temporaryLimit, now, refMs)) return true;
+  const videoLimited = isMuseBucketLimited(quota.weeklyVideoLimit, now, refMs);
+  if (kind === "video" && videoLimited) return true;
+  const hasAdditionalTokens =
+    typeof quota.totalTokens?.remaining === "number" && Number.isFinite(quota.totalTokens.remaining) && quota.totalTokens.remaining > 0;
+  if (isMuseBucketLimited(quota.weeklyLimit, now, refMs) && !hasAdditionalTokens) return true;
+  if (quota.status !== "exhausted") return false;
+  if (quota.resetAt) {
+    const resetMs = parseResetAtToMs(quota.resetAt, refMs);
+    if (resetMs !== null && resetMs <= now) return false;
+  }
+  if (kind === "image" && quota.source === "runtime_limit") {
+    const hasTokensLeft = quota.totalTokens?.remaining !== 0;
+    const isLegacyVideoOnly =
+      videoLimited ||
+      WEEKLY_VIDEO_LIMIT_RE.test(foldAscii(quota.error ?? "")) ||
+      WEEKLY_VIDEO_LIMIT_RE.test(foldAscii(quota.rawSummary ?? ""));
+    if (isLegacyVideoOnly && hasTokensLeft && !isMuseBucketLimited(quota.temporaryLimit, now, refMs)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Return the UTC epoch ms when a limited account will next become eligible for `kind` (null if not limited or no parseable reset). */
+export function getMuseNextAvailableAtMs(
+  quota: MuseQuotaInfo | null | undefined,
+  kind: "image" | "video" = "image",
+  now = Date.now(),
+): number | null {
+  if (!quota || !isMuseAccountLimitedForKind(quota, kind, now)) return null;
+  const refMs = typeof quota.checkedAt === "number" && Number.isFinite(quota.checkedAt) ? quota.checkedAt : now;
+  const times: number[] = [];
+  if (isMuseBucketLimited(quota.temporaryLimit, now, refMs)) {
+    const ms = parseResetAtToMs(quota.temporaryLimit?.resetAt, refMs);
+    if (ms === null) return null;
+    times.push(ms);
+  }
+  if (kind === "video" && isMuseBucketLimited(quota.weeklyVideoLimit, now, refMs)) {
+    const ms = parseResetAtToMs(quota.weeklyVideoLimit?.resetAt ?? quota.weeklyLimit?.resetAt ?? quota.resetAt, refMs);
+    if (ms === null) return null;
+    times.push(ms);
+  }
+  const hasAdditionalTokens =
+    typeof quota.totalTokens?.remaining === "number" && Number.isFinite(quota.totalTokens.remaining) && quota.totalTokens.remaining > 0;
+  if (isMuseBucketLimited(quota.weeklyLimit, now, refMs) && !hasAdditionalTokens) {
+    const ms = parseResetAtToMs(quota.weeklyLimit?.resetAt ?? quota.resetAt, refMs);
+    if (ms === null) return null;
+    times.push(ms);
+  }
+  if (times.length === 0 && quota.status === "exhausted") {
+    const ms = parseResetAtToMs(quota.resetAt, refMs);
+    if (ms === null) return null;
+    times.push(ms);
+  }
+  return times.length > 0 ? Math.max(...times) : null;
+}
+
+/**
+ * Inspect stored `MuseQuotaInfo` against `now`:
+ * - Normalizes any legacy non-ISO `resetAt` strings to UTC ISO-8601.
+ * - Clears expired `temporaryLimit`, `weeklyVideoLimit`, `weeklyLimit`, or top-level `exhausted` locks.
+ */
+export function reactivateExpiredMuseQuota(
+  quota: MuseQuotaInfo | null | undefined,
+  now = Date.now(),
+): { quota: MuseQuotaInfo | null | undefined; changed: boolean; reactivated: boolean } {
+  if (!quota) return { quota, changed: false, reactivated: false };
+  if (quota.status === "auth_error" || quota.status === "check_failed") {
+    return { quota, changed: false, reactivated: false };
+  }
+  const refMs = typeof quota.checkedAt === "number" && Number.isFinite(quota.checkedAt) ? quota.checkedAt : now;
+  let changed = false;
+  let reactivated = false;
+  const next: MuseQuotaInfo = { ...quota };
+
+  if (next.resetAt) {
+    const iso = normalizeResetAtIso(next.resetAt, refMs);
+    if (iso && iso !== next.resetAt) {
+      next.resetAt = iso;
+      changed = true;
+    }
+  }
+  for (const key of ["temporaryLimit", "weeklyVideoLimit", "weeklyLimit"] as const) {
+    const b = next[key];
+    if (b?.resetAt) {
+      const iso = normalizeResetAtIso(b.resetAt, refMs);
+      if (iso && iso !== b.resetAt) {
+        next[key] = { ...b, resetAt: iso };
+        changed = true;
+      }
+    }
+  }
+
+  if (next.temporaryLimit?.status === "exhausted" && next.temporaryLimit.resetAt) {
+    const ms = parseResetAtToMs(next.temporaryLimit.resetAt, refMs);
+    if (ms !== null && ms <= now) {
+      next.temporaryLimit = null;
+      changed = true;
+      reactivated = true;
+    }
+  }
+  if (next.weeklyVideoLimit?.status === "exhausted" && next.weeklyVideoLimit.resetAt) {
+    const ms = parseResetAtToMs(next.weeklyVideoLimit.resetAt, refMs);
+    if (ms !== null && ms <= now) {
+      next.weeklyVideoLimit = null;
+      changed = true;
+      reactivated = true;
+    }
+  }
+  if (next.weeklyLimit?.status === "exhausted" && next.weeklyLimit.resetAt) {
+    const ms = parseResetAtToMs(next.weeklyLimit.resetAt, refMs);
+    if (ms !== null && ms <= now) {
+      next.weeklyLimit = {
+        ...next.weeklyLimit,
+        percentUsed: 0,
+        remaining: 100,
+        used: 0,
+        status: "available",
+        resetAt: null,
+        rawText: "Weekly limit reset",
+      };
+      changed = true;
+      reactivated = true;
+    }
+  }
+
+  const topResetMs = next.resetAt ? parseResetAtToMs(next.resetAt, refMs) : null;
+  const topResetExpired = topResetMs !== null && topResetMs <= now;
+  if (next.status === "exhausted" && (topResetExpired || reactivated)) {
+    const recomputed = resolveOverallQuotaStatus({
+      weeklyLimit: next.weeklyLimit ?? null,
+      temporaryLimit: next.temporaryLimit ?? null,
+      weeklyVideoLimit: next.weeklyVideoLimit ?? null,
+      totalTokens: next.totalTokens ?? null,
+    });
+    const finalStatus = recomputed === "unknown" ? "available" : recomputed;
+    if (finalStatus !== "exhausted") {
+      next.status = finalStatus;
+      if (topResetExpired) next.resetAt = null;
+      if (next.totalTokens?.remaining !== null && next.totalTokens?.remaining !== undefined) {
+        next.remaining = next.totalTokens.remaining;
+        next.total = next.totalTokens.total ?? next.total;
+        next.used = next.totalTokens.used ?? next.used;
+      } else if (next.remaining === 0) {
+        next.remaining = null;
+      }
+      next.error = null;
+      next.rawSummary = next.weeklyVideoLimit?.status === "exhausted"
+        ? "Limit reset · Video weekly still limited (images OK)"
+        : "Limit reset — account reactivated";
+      changed = true;
+      reactivated = true;
+    }
+  } else if (reactivated) {
+    const recomputed = resolveOverallQuotaStatus({
+      weeklyLimit: next.weeklyLimit ?? null,
+      temporaryLimit: next.temporaryLimit ?? null,
+      weeklyVideoLimit: next.weeklyVideoLimit ?? null,
+      totalTokens: next.totalTokens ?? null,
+    });
+    next.status = recomputed === "unknown" ? "available" : recomputed;
+    if (topResetExpired) next.resetAt = null;
+    next.error = null;
+    if (next.rawSummary && /video weekly|temp:\s*limited/i.test(next.rawSummary)) {
+      next.rawSummary = "Limit reset — account reactivated";
+    }
+  }
+
+  return { quota: changed ? next : quota, changed, reactivated };
+}
+
+/** Build a structured runtime limit quota snapshot with normalized ISO resetAt and safe fallback cooldown windows. */
+export function buildRuntimeMuseQuotaLimit(
+  prevQuota: MuseQuotaInfo | null | undefined,
+  reasonMsg: string,
+  kind: "image" | "video" = "image",
+  now = Date.now(),
+): MuseQuotaInfo {
+  const prevRefMs = typeof prevQuota?.checkedAt === "number" && Number.isFinite(prevQuota.checkedAt) ? prevQuota.checkedAt : now;
+  const summaryText = reasonMsg.trim().slice(0, 200) || "Quota exhausted";
+  const folded = foldAscii(summaryText);
+  const isWeeklyVideoLimit =
+    WEEKLY_VIDEO_LIMIT_RE.test(folded) ||
+    (kind === "video" && /\b(?:video(?:\s+generation)?\s+limit|gioi\s*han\s*(?:tao\s*)?video)\b/i.test(folded));
+  const isTemporaryLimit =
+    !isWeeklyVideoLimit &&
+    /\b(?:temporary|temporarily|short[\s_-]?term|hourly|session|burst|cooldown|rate[\s_-]?limit|too\s+many\s+requests|429|try\s+again\s+in|tam\s*thoi|thu\s+lai\s+sau)\b/i.test(
+      folded,
+    );
+  const isDailyLimit = !isWeeklyVideoLimit && !isTemporaryLimit && /\b(?:daily|today|24[\s-]?hour|hom\s+nay|hang\s+ngay)\b/i.test(folded);
+  const isHourlyLimit = /\b(?:hourly|1\s*hour|per\s*hour|moi\s*gio)\b/i.test(folded);
+  const isWeeklyLimit = !isWeeklyVideoLimit && !isTemporaryLimit && /\b(?:weekly|7[\s-]?day|hang\s+tuan)\b/i.test(folded);
+
+  const resetMatch =
+    folded.match(/\b(?:resets?|try\s+again)\s+(?:in|at|on)\s+([A-Za-z0-9:,\-\/\s]{2,32})/i) ??
+    folded.match(/\b(?:dat\s+lai|thu\s+lai)\s+(?:vao|sau|luc)\s+([A-Za-z0-9:,\-\/\s]{2,32})/i);
+  const parsedResetIso = normalizeResetAtIso(resetMatch ? resetMatch[1]!.trim() : null, now);
+  const prevWeeklyResetIso = normalizeResetAtIso(prevQuota?.weeklyLimit?.resetAt ?? prevQuota?.resetAt, prevRefMs);
+  const futurePrevWeeklyResetIso =
+    prevWeeklyResetIso && Date.parse(prevWeeklyResetIso) > now ? prevWeeklyResetIso : null;
+
+  if (isWeeklyVideoLimit) {
+    const prevTokensRemaining = prevQuota?.totalTokens?.remaining ?? prevQuota?.remaining ?? null;
+    const weeklyExhausted = prevQuota?.weeklyLimit?.status === "exhausted";
+    const totalExhausted = prevTokensRemaining === 0 && (weeklyExhausted || !prevQuota?.weeklyLimit);
+    const nextStatus: MuseQuotaStatus = totalExhausted
+      ? "exhausted"
+      : prevQuota?.status && prevQuota.status !== "exhausted" && prevQuota.status !== "unknown"
+        ? prevQuota.status
+        : "available";
+    const videoResetAt = parsedResetIso ?? futurePrevWeeklyResetIso ?? new Date(now + DEFAULT_WEEKLY_LIMIT_COOLDOWN_MS).toISOString();
+    return {
+      remaining: prevQuota?.remaining ?? null,
+      total: prevQuota?.total ?? null,
+      used: prevQuota?.used ?? null,
+      unit: prevQuota?.unit ?? "tokens",
+      plan: prevQuota?.plan ?? null,
+      resetAt: normalizeResetAtIso(prevQuota?.resetAt, prevRefMs) ?? videoResetAt,
+      checkedAt: now,
+      status: nextStatus,
+      source: "runtime_limit",
+      rawSummary: prevQuota?.rawSummary && !/video weekly/i.test(prevQuota.rawSummary)
+        ? `${prevQuota.rawSummary} · Video weekly: limit reached (images OK)`
+        : `Video weekly: limit reached (images OK) · ${summaryText.slice(0, 110)}`,
+      error: summaryText,
+      weeklyLimit: prevQuota?.weeklyLimit ?? null,
+      temporaryLimit: prevQuota?.temporaryLimit ?? null,
+      weeklyVideoLimit: {
+        label: "Weekly video limit",
+        percentUsed: 100,
+        remaining: 0,
+        total: 100,
+        used: 100,
+        unit: "%",
+        resetAt: videoResetAt,
+        status: "exhausted",
+        rawText: summaryText,
+      },
+      totalTokens: prevQuota?.totalTokens ?? null,
+    };
+  }
+
+  if (isTemporaryLimit) {
+    const tempResetAt =
+      parsedResetIso ?? new Date(now + (isHourlyLimit ? 3_600_000 : DEFAULT_TEMPORARY_LIMIT_COOLDOWN_MS)).toISOString();
+    return {
+      remaining: prevQuota?.remaining ?? null,
+      total: prevQuota?.total ?? null,
+      used: prevQuota?.used ?? null,
+      unit: prevQuota?.unit ?? "tokens",
+      plan: prevQuota?.plan ?? null,
+      resetAt: tempResetAt,
+      checkedAt: now,
+      status: "exhausted",
+      source: "runtime_limit",
+      rawSummary: `Temp: limited (resets ${tempResetAt.slice(0, 16).replace("T", " ")}Z)${prevQuota?.rawSummary ? ` · ${prevQuota.rawSummary}` : ""}`,
+      error: summaryText,
+      weeklyLimit: prevQuota?.weeklyLimit ?? null,
+      temporaryLimit: {
+        label: "Temporary limit",
+        percentUsed: 100,
+        remaining: 0,
+        total: 100,
+        used: 100,
+        unit: "%",
+        resetAt: tempResetAt,
+        status: "exhausted",
+        rawText: summaryText,
+      },
+      weeklyVideoLimit: prevQuota?.weeklyVideoLimit ?? null,
+      totalTokens: prevQuota?.totalTokens ?? null,
+    };
+  }
+
+  const fallbackResetAt =
+    parsedResetIso ??
+    (isDailyLimit
+      ? new Date(now + DEFAULT_DAILY_LIMIT_COOLDOWN_MS).toISOString()
+      : isWeeklyLimit
+        ? futurePrevWeeklyResetIso ?? new Date(now + DEFAULT_WEEKLY_LIMIT_COOLDOWN_MS).toISOString()
+        : futurePrevWeeklyResetIso ?? null);
+  return {
+    remaining: 0,
+    total: prevQuota?.total ?? null,
+    used: prevQuota?.total ?? prevQuota?.used ?? null,
+    unit: prevQuota?.unit ?? "tokens",
+    plan: prevQuota?.plan ?? null,
+    resetAt: fallbackResetAt,
+    checkedAt: now,
+    status: "exhausted",
+    source: "runtime_limit",
+    rawSummary: summaryText,
+    error: summaryText,
+    weeklyLimit: prevQuota?.weeklyLimit ?? null,
+    temporaryLimit: prevQuota?.temporaryLimit ?? null,
+    weeklyVideoLimit: prevQuota?.weeklyVideoLimit ?? null,
+    totalTokens: prevQuota?.totalTokens
+      ? {
+          ...prevQuota.totalTokens,
+          remaining: 0,
+          percentUsed: 100,
+          used: prevQuota.totalTokens.total ?? prevQuota.totalTokens.used ?? null,
+          status: "exhausted",
+        }
+      : {
+          label: "Additional tokens",
+          percentUsed: 100,
+          remaining: 0,
+          total: prevQuota?.total ?? null,
+          used: prevQuota?.total ?? null,
+          unit: "tokens",
+          resetAt: null,
+          status: "exhausted",
+          rawText: summaryText,
+        },
+  };
+}
+
+/** Quota health score for smooth rotation ordering (tier 0 = healthy, tier 1 = low; lower percentUsed preferred). */
+export function getMuseAccountUsageScore(quota: MuseQuotaInfo | null | undefined): {
+  healthTier: number;
+  percentUsed: number | null;
+} {
+  if (!quota) return { healthTier: 0, percentUsed: null };
+  const pct =
+    typeof quota.weeklyLimit?.percentUsed === "number" && Number.isFinite(quota.weeklyLimit.percentUsed)
+      ? quota.weeklyLimit.percentUsed
+      : null;
+  const isLow = quota.status === "low" || quota.weeklyLimit?.status === "low" || (pct !== null && pct >= 80);
+  return { healthTier: isLow ? 1 : 0, percentUsed: pct };
 }

@@ -16,6 +16,8 @@ const BLOCKED_POLICY_RE =
   /violates?\s+(?:our\s+)?(?:content\s+|safety\s+)?polic|content\s+policy|safety\s+(?:filter|policy|guidelines)|moderation|inappropriate|not\s+allowed|can(?:not|['’]?t)\s+fulfill|cannot\s+assist|prohibited\s+content|\b(?:vi\s+pham\s+chinh\s+sach|noi\s+dung\s+khong\s+phu\s+hop)\b/i;
 const CLIP_REFUSAL_RE =
   /\bdon['’]?t\s+have\s+a\s+scene(?:\s+to\s+generate\s+from\s+that)?|\bcan(?:not|['’]?t| not)\s+(?:generate|create|make)\s+(?:a\s+|this\s+)?(?:video|clip)|\bunable\s+to\s+(?:generate|create|make)\s+(?:a\s+|this\s+)?(?:video|clip)|\b(?:can['’]?t|cannot|can not|unable to|not able to|won['’]?t be able)\b|\b(?:khong\s+(?:the|lam\s+duoc|tao\s+duoc)|chua\s+(?:lam|tao)\s+duoc|tu\s+choi)\b/i;
+const CLIP_NO_OUTPUT_RE =
+  /\b(?:didn['’]?t|did\s+not|failed\s+to)\s+(?:generate|produce|create|render)(?:\s+(?:a|any|the|this))?(?:\s+(?:video|clip|mp4))?\b|\bno\s+(?:playable\s+)?(?:video|clip|mp4)\s+(?:was\s+|were\s+)?(?:produced|generated|created|exists?|yet|available)\b|\bdo\s+not\s+claim\s+(?:clip|video)\s+exists?\b|\b(?:chua\s+(?:ra\s+duoc|co\s+file|tao\s+ra\s+duoc)|khong\s+tao\s+ra\s+duoc)\s+(?:video|clip|mp4)\b/i;
 const VIDEO_NOT_FOUND_RE = /video not found|\bkhong tim thay video\b/i;
 const ACTIVE_PROGRESS_RE = /\b(?:generating|rendering|creating|working on|processing|in progress|queued|please wait|dang tao)\b/i;
 const PAGE_ALERT_MATCH_RE =
@@ -68,6 +70,13 @@ export function classifyPendingClipReply(
     return {
       terminalError: new MuseError("generation_failed", `Muse AI refused video generation: ${trimmed.slice(0, 300)}`, {
         retryable: false,
+      }),
+    };
+  }
+  if (CLIP_NO_OUTPUT_RE.test(folded)) {
+    return {
+      terminalError: new MuseError("generation_failed", `Muse AI failed to produce a video: ${trimmed.slice(0, 300)}`, {
+        retryable: true,
       }),
     };
   }

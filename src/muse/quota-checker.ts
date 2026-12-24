@@ -345,12 +345,14 @@ export async function runMuseAccountQuotaCheck(
     const { quota, invite, viewerId, url } = await checkMuseQuotaOnPage(page, museUrl);
     if (quota.status === "auth_error") {
       await store.markAccountStatus(account.id, "needs_login", { lastLoginUrl: url });
+      await store.setAccountQuota(account.id, quota);
     } else if (quota.status !== "check_failed") {
       await store.markAccountStatus(account.id, "connected", {
         ...(viewerId ? { viewerId } : {}),
         ...(invite ? { invite } : {}),
         lastLoginUrl: url,
       });
+      await store.setAccountQuota(account.id, quota);
     }
     const effectiveInvite = invite ?? account.invite;
     return {

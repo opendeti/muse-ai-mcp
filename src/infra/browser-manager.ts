@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { statSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { existsSync, statSync } from "node:fs";
+import { mkdir, readFile, unlink } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -821,6 +821,146 @@ export class BrowserManager {
       await unlink(filePath).catch(() => undefined);
     }
     return imported;
+  }
+
+  /** Reads staged pending-cookies without consuming them (used by bulk export). */
+  async readPendingCookies(accountId: string): Promise<TransferredCookie[]> {
+    const filePath = this.pendingCookiesFile(accountId);
+    try {
+      const rawText = await readFile(filePath, "utf8");
+      const parsed = JSON.parse(rawText) as unknown;
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { cookies?: unknown }).cookies)
+          ? (parsed as { cookies: unknown[] }).cookies
+          : [];
+      return rawList
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((c): TransferredCookie | null => {
+          const name = typeof c.name === "string" ? c.name.trim() : "";
+          const value = typeof c.value === "string" ? c.value : "";
+          const domain = typeof c.domain === "string" ? c.domain.trim() : "";
+          if (!name || !domain) return null;
+          const exp =
+            typeof c.expirationDate === "number" && Number.isFinite(c.expirationDate) && c.expirationDate > 0
+              ? c.expirationDate
+              : typeof c.expires === "number" && Number.isFinite(c.expires) && c.expires > 0
+                ? c.expires
+                : undefined;
+          const sameSite =
+            c.sameSite === "no_restriction" ||
+            c.sameSite === "lax" ||
+            c.sameSite === "strict" ||
+            c.sameSite === "unspecified"
+              ? c.sameSite
+              : undefined;
+          return {
+            name,
+            value,
+            domain,
+            path: typeof c.path === "string" ? c.path : "/",
+            hostOnly: typeof c.hostOnly === "boolean" ? c.hostOnly : !domain.startsWith("."),
+            ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
+            ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
+            ...(sameSite ? { sameSite } : {}),
+            ...(exp !== undefined ? { expirationDate: exp } : {}),
+          };
+        })
+        .filter((item): item is TransferredCookie => item !== null);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Atomically stages pending cookies for an account so the next browser open injects them without launching Chrome now. */
+  async stagePendingCookies(accountId: string, cookies: TransferredCookie[], importedAt = Date.now()): Promise<void> {
+    const filePath = this.pendingCookiesFile(accountId);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await atomicWriteJson(filePath, {
+      provider: "muse-ai",
+      accountId: validateAccountId(accountId),
+      importedAt,
+      cookies,
+    });
+  }
+
+  /** Extracts live Muse/Meta/Facebook cookies for an account from pending-cookies or its local Chromium profile. */
+  async exportAccountCookies(
+    accountId: string,
+    options: { extractFromBrowser?: boolean } = {},
+  ): Promise<{ cookies: TransferredCookie[]; source: "pending" | "browser" | "none" }> {
+    const id = validateAccountId(accountId);
+    const pending = await this.readPendingCookies(id);
+    if (pending.length > 0) {
+      return { cookies: pending, source: "pending" };
+    }
+    if (options.extractFromBrowser === false) {
+      return { cookies: [], source: "none" };
+    }
+
+    const existing = this.handles.get(id);
+    const toTransferred = (
+      rawList: Awaited<ReturnType<BrowserContext["cookies"]>>,
+    ): TransferredCookie[] =>
+      rawList
+        .filter((c) => c.name && c.domain)
+        .map((c): TransferredCookie => {
+          const sameSite =
+            c.sameSite === "None"
+              ? "no_restriction"
+              : c.sameSite === "Lax"
+                ? "lax"
+                : c.sameSite === "Strict"
+                  ? "strict"
+                  : "unspecified";
+          return {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path || "/",
+            hostOnly: !c.domain.startsWith("."),
+            secure: c.secure,
+            httpOnly: c.httpOnly,
+            sameSite,
+            ...(c.expires && c.expires > 0 ? { expirationDate: c.expires } : {}),
+          };
+        });
+
+    const targetOrigins = ["https://muse.ai", "https://meta.ai", "https://www.facebook.com"];
+    if (existing && existing.browser.isConnected() && !existing.page.isClosed()) {
+      const live = await existing.context.cookies(targetOrigins).catch(() => []);
+      const converted = toTransferred(live);
+      return converted.length > 0 ? { cookies: converted, source: "browser" } : { cookies: [], source: "none" };
+    }
+
+    // Only launch headless Chromium if this account actually has a populated profile cookies DB on disk.
+    const profileDir = this.store.profileDir(id);
+    const hasProfileDb =
+      existsSync(path.join(profileDir, "Default", "Network", "Cookies")) ||
+      existsSync(path.join(profileDir, "Default", "Cookies"));
+    if (!hasProfileDb) {
+      return { cookies: [], source: "none" };
+    }
+
+    return this.runExclusive(id, async () => {
+      const stillPending = await this.readPendingCookies(id);
+      if (stillPending.length > 0) return { cookies: stillPending, source: "pending" };
+      const hadHandle = this.handles.has(id);
+      try {
+        await this.pageFor(id);
+        const handle = this.handles.get(id);
+        if (!handle) return { cookies: [], source: "none" };
+        const live = await handle.context.cookies(targetOrigins).catch(() => []);
+        const converted = toTransferred(live);
+        return converted.length > 0 ? { cookies: converted, source: "browser" } : { cookies: [], source: "none" };
+      } catch {
+        return { cookies: [], source: "none" };
+      } finally {
+        if (!hadHandle) {
+          await this.closeProfileSessions(id).catch(() => undefined);
+        }
+      }
+    });
   }
 
   async importCookies(

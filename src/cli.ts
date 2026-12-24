@@ -78,6 +78,59 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "account" && sub === "export") {
+      const rest = args.slice(2);
+      const outputPath = optionValue(rest, "--out");
+      const formatArg = optionValue(rest, "--format");
+      const format = formatArg === "jsonl" || formatArg === "txt" ? formatArg : "json";
+      const accountsArg = optionValue(rest, "--accounts");
+      const accountIds = accountsArg
+        ? accountsArg.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const concurrencyRaw = optionValue(rest, "--concurrency");
+      const concurrency = concurrencyRaw ? Number.parseInt(concurrencyRaw, 10) : undefined;
+      const res = await muse.exportAccountsBulk({
+        ...(accountIds?.length ? { accountIds } : {}),
+        ...(outputPath ? { outputPath } : {}),
+        format,
+        includeCookies: !rest.includes("--no-cookies"),
+        includeSecrets: !rest.includes("--mask-secrets"),
+        extractFromBrowser: !rest.includes("--no-browser"),
+        ...(concurrency !== undefined && Number.isFinite(concurrency) ? { concurrency } : {}),
+        returnInline: !outputPath,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (command === "account" && sub === "import") {
+      const rest = args.slice(2);
+      const positionalFile = rest[0] && !rest[0].startsWith("--") ? rest[0] : undefined;
+      const filePath = optionValue(rest, "--file") ?? positionalFile;
+      if (!filePath) {
+        console.error(
+          "Usage: deti-muse-cli account import <file-path> [--proxy <url>] [--video-proxy <url>] [--overwrite] [--dry-run]",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const defaultProxy = optionValue(rest, "--proxy");
+      const defaultVideoProxy = optionValue(rest, "--video-proxy");
+      const overwrite = rest.includes("--overwrite");
+      const dryRun = rest.includes("--dry-run");
+      const res = await muse.importAccountsBulk({
+        filePath,
+        ...(defaultProxy !== undefined ? { defaultProxy } : {}),
+        ...(defaultVideoProxy !== undefined ? { defaultVideoProxy } : {}),
+        overwrite,
+        skipExisting: !overwrite,
+        dryRun,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      if (res.failed > 0 && res.added === 0 && res.updated === 0) process.exitCode = 1;
+      return;
+    }
+
     if (command === "account" && sub === "default") {
       const accountId = args[2];
       if (!accountId || accountId.startsWith("--")) {
@@ -330,7 +383,7 @@ async function main(): Promise<void> {
     }
 
     console.error(
-      "Usage: deti-muse-cli <doctor|browser detect|bridge status|account list|account status [--live]|account connect [id] [--wait 300]|account proxy [<url>|--clear]|reset [--proxy <url>] [--agent-name Muse] [--dry-run]|chats list|chat \"<prompt>\"|generate image|video \"<prompt>\"|job list|job status <id>|dump-dom>",
+      "Usage: deti-muse-cli <doctor|browser detect|bridge status|account list|account export [--out <file>] [--format json|jsonl|txt] [--accounts a,b]|account import <file> [--proxy <url>] [--overwrite] [--dry-run]|account status [--live]|account connect [id] [--wait 300]|account proxy [<url>|--clear]|reset [--proxy <url>] [--agent-name Muse] [--dry-run]|chats list|chat \"<prompt>\"|generate image|video \"<prompt>\"|job list|job status <id>|dump-dom>",
     );
     process.exitCode = 1;
   } finally {

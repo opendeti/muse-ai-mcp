@@ -1,4 +1,5 @@
 import { existsSync, rmSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -12,11 +13,16 @@ import { validateAccountId } from "../domain/paths.js";
 import { isExplicitNoProxy, maskProxyForDisplay, parseProxyConfig, type ParsedProxyConfig } from "../domain/proxy.js";
 import { isVideoRegionRefusal, isVideoUnavailable } from "../domain/video-access.js";
 import type {
+  AccountConnectionStatus,
+  AccountExportEntry,
+  AccountExportFormat,
+  AccountImportInputItem,
   AccountListResult, AccountLoginResult, AccountProxyResult, AccountQuotaBulkItem,
-  AccountQuotaBulkResult, AccountRecord, AccountsFile,
+  AccountQuotaBulkResult, AccountRecord, AccountsExportBundle, AccountsExportResult,
+  AccountsFile, AccountsImportItemResult, AccountsImportResult,
   AccountStatusReport, AccountSummaryItem, DoctorReport, MediaProbe, MuseChatSummary,
   MuseJob, MuseJobRequest, MuseMessageItem, ResetMuseBulkItem, ResetMuseBulkResult,
-  ResetMuseResult, SetDefaultAccountResult, TransferredBrowserSession,
+  ResetMuseResult, SetDefaultAccountResult, TransferredBrowserSession, TransferredCookie,
 } from "../domain/types.js";
 import { findBrowserExecutable } from "../infra/browser-detector.js";
 import type { BrowserManager } from "../infra/browser-manager.js";
@@ -39,7 +45,19 @@ import {
   runMuseAttachBrowser,
   verifyAndSyncMuseSession,
 } from "./quota-checker.js";
+import { isMuseAccountLimitedForKind } from "./quota-parser.js";
 import { runSubmitWithComposerRecovery } from "./composer-wait.js";
+import {
+  buildExportEntry,
+  deriveAccountIdFromHint,
+  hashCredentialFingerprint,
+  MUSE_ACCOUNTS_EXPORT_FORMAT,
+  normalizeExportCookies,
+  normalizeOptionalProxyValue,
+  parseBulkAccountsContent,
+  parseCookieHeaderString,
+  serializeExportBundle,
+} from "./account-transfer.js";
 import { closeMediaLightboxIfOpen, evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
 import { downloadOriginals, verifiedCache } from "./image-original.js";
 import {
@@ -85,7 +103,7 @@ export interface MuseServiceOptions {
   /** tests: fake page steps (the live chat driver otherwise) */
   driver?: Partial<MuseDriver>;
   /** tests: how a clip Muse answered in words is waited for (CLIP_WAIT otherwise) */
-  clipWait?: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
+  clipWait?: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number; emptyNewThreadMs?: number };
   /** tests: override rolling concurrency limits instead of reading live media/prefs.json */
   concurrencyOverrides?: Partial<ConcurrencyLimits>;
 }
@@ -112,7 +130,7 @@ export class MuseService {
   private readonly activeOperations = new Map<string, number>();
   private readonly dispatchMutex = new KeyedMutex();
   private readonly driver: MuseDriver;
-  private readonly clipWait: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number };
+  private readonly clipWait: { recheckMs: number; notFoundMs: number; staticNoCardMs?: number; pollTimeoutMs?: number; emptyNewThreadMs?: number };
   private readonly concurrencyOverrides: Partial<ConcurrencyLimits> | undefined;
   private readonly jobQueue: RollingJobQueue;
   /** clips in progress, by job id: the release of the proxy each holds its account's browser on */
@@ -245,6 +263,318 @@ export class MuseService {
       connectionStatus: account.connectionStatus ?? "unverified",
       ...(previousDefaultAccountId ? { previousDefaultAccountId } : {}),
       message: `Set Muse AI default account to '${account.id}'.`,
+    };
+  }
+
+  async exportAccountsBulk(options: {
+    accountIds?: string[];
+    format?: AccountExportFormat;
+    includeCookies?: boolean;
+    includeSecrets?: boolean;
+    extractFromBrowser?: boolean;
+    outputPath?: string;
+    returnInline?: boolean;
+    concurrency?: number;
+  } = {}): Promise<AccountsExportResult> {
+    const file = await this.store.listAccounts();
+    const format: AccountExportFormat = options.format ?? "json";
+    const includeCookies = options.includeCookies !== false;
+    const includeSecrets = options.includeSecrets !== false;
+    const extractFromBrowser = options.extractFromBrowser !== false;
+    const requested = (options.accountIds ?? []).map((id) => id.trim()).filter(Boolean);
+    const targetAccounts =
+      requested.length > 0
+        ? Array.from(new Set(requested.map((id) => validateAccountId(id))))
+            .map((id) => file.accounts.find((acc) => acc.id === id))
+            .filter((acc): acc is AccountRecord => Boolean(acc))
+        : file.accounts;
+
+    const entries: AccountExportEntry[] = new Array(targetAccounts.length);
+    let cookiesExported = 0;
+    let cookiesMissing = 0;
+
+    if (targetAccounts.length > 0) {
+      const workerCount = Math.min(
+        Math.max(1, Math.floor(options.concurrency ?? this.getConcurrencyLimits().maxBrowsers)),
+        10,
+        targetAccounts.length,
+      );
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const idx = cursor++;
+          if (idx >= targetAccounts.length) return;
+          const acc = targetAccounts[idx]!;
+          let cookies: TransferredCookie[] = [];
+          if (includeCookies) {
+            const extracted = await this.browsers.exportAccountCookies(acc.id, { extractFromBrowser });
+            cookies = normalizeExportCookies(extracted.cookies, { filterMuseDomains: true });
+            if (cookies.length > 0) cookiesExported += 1;
+            else cookiesMissing += 1;
+          }
+          entries[idx] = buildExportEntry(acc, cookies, { includeCookies, includeSecrets });
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+
+    const bundle: AccountsExportBundle = {
+      format: MUSE_ACCOUNTS_EXPORT_FORMAT,
+      version: 1,
+      provider: "muse-ai",
+      exportedAt: new Date().toISOString(),
+      ...(file.defaultAccountId ? { defaultAccountId: file.defaultAccountId } : {}),
+      count: entries.length,
+      accounts: entries,
+    };
+
+    const outputPath = options.outputPath?.trim() ? path.resolve(options.outputPath.trim()) : undefined;
+    if (outputPath) {
+      await mkdir(path.dirname(outputPath), { recursive: true });
+      const serialized = serializeExportBundle(bundle, format);
+      await writeFile(outputPath, serialized, { encoding: "utf8", mode: 0o600 });
+    }
+
+    const shouldReturnInline = options.returnInline ?? !outputPath;
+    const safeInlineAccounts: AccountExportEntry[] | undefined = shouldReturnInline
+      ? entries.map((item) => {
+          if (includeCookies && outputPath) {
+            const copy: AccountExportEntry = { ...item };
+            delete copy.cookies;
+            return copy;
+          }
+          return item;
+        })
+      : undefined;
+
+    return {
+      format,
+      ...(outputPath ? { outputPath } : {}),
+      total: entries.length,
+      cookiesExported,
+      cookiesMissing,
+      accountIds: entries.map((e) => e.accountId),
+      ...(safeInlineAccounts ? { accounts: safeInlineAccounts } : {}),
+      message: outputPath
+        ? `Exported ${entries.length} Muse AI account(s) (${cookiesExported} with cookies) to ${outputPath}.`
+        : `Exported ${entries.length} Muse AI account(s) (${cookiesExported} with cookies).`,
+    };
+  }
+
+  async importAccountsBulk(options: {
+    filePath?: string;
+    rawText?: string;
+    accounts?: AccountImportInputItem[];
+    defaultProxy?: string;
+    defaultVideoProxy?: string;
+    skipExisting?: boolean;
+    overwrite?: boolean;
+    dryRun?: boolean;
+  } = {}): Promise<AccountsImportResult> {
+    const overwrite = Boolean(options.overwrite);
+    const skipExisting = options.skipExisting !== false && !overwrite;
+    const dryRun = Boolean(options.dryRun);
+    const defaultProxy = normalizeOptionalProxyValue(options.defaultProxy);
+    const defaultVideoProxy = normalizeOptionalProxyValue(options.defaultVideoProxy) ?? defaultProxy;
+
+    let parsedRows: Array<{ index: number; item?: AccountImportInputItem; error?: string }> = [];
+    if (Array.isArray(options.accounts) && options.accounts.length > 0) {
+      parsedRows = options.accounts.map((item, index) => ({ index, item }));
+    } else if (options.filePath?.trim()) {
+      const absPath = path.resolve(options.filePath.trim());
+      const content = await readFile(absPath, "utf8");
+      parsedRows = parseBulkAccountsContent(content);
+    } else if (options.rawText?.trim()) {
+      parsedRows = parseBulkAccountsContent(options.rawText);
+    } else {
+      throw new MuseError("validation_error", "Provide filePath, rawText, or accounts to bulk import Muse AI accounts.");
+    }
+
+    const existingFile = await this.store.listAccounts();
+    const existingIds = new Set(existingFile.accounts.map((a) => a.id));
+    const seenBatchIds = new Set<string>();
+    const results: AccountsImportItemResult[] = [];
+    const stagedWrites: Array<{ id: string; cookies: TransferredCookie[]; importedAt: number }> = [];
+    const upsertEntries: Array<{
+      id: string;
+      label?: string;
+      browserMode?: AccountRecord["browserMode"];
+      connectionStatus?: AccountConnectionStatus;
+      proxy?: string;
+      videoProxy?: string;
+      gpmProfile?: string;
+      cdpUrl?: string;
+      viewerId?: string;
+      inviteCode?: string;
+      sessionData?: Record<string, unknown>;
+    }> = [];
+    const upsertResultIndex: number[] = [];
+
+    for (let i = 0; i < parsedRows.length; i += 1) {
+      const row = parsedRows[i]!;
+      if (row.error || !row.item) {
+        results.push({ index: row.index, action: "failed", error: row.error ?? "Invalid account entry." });
+        continue;
+      }
+
+      const item = row.item;
+      let accountId: string;
+      try {
+        accountId = item.accountId?.trim()
+          ? validateAccountId(item.accountId)
+          : deriveAccountIdFromHint(item.label || item.gpmProfile || "", i);
+      } catch (err) {
+        results.push({
+          index: row.index,
+          ...(item.label ? { label: item.label } : {}),
+          action: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      if (seenBatchIds.has(accountId)) {
+        results.push({
+          index: row.index,
+          accountId,
+          ...(item.label ? { label: item.label } : {}),
+          action: "skipped",
+          error: "Duplicate accountId in import payload.",
+        });
+        continue;
+      }
+      seenBatchIds.add(accountId);
+
+      if (existingIds.has(accountId) && skipExisting && !overwrite) {
+        results.push({
+          index: row.index,
+          accountId,
+          ...(item.label ? { label: item.label } : {}),
+          action: "skipped",
+        });
+        continue;
+      }
+
+      let cookies: TransferredCookie[] = [];
+      if (typeof item.cookies === "string") {
+        const s = item.cookies.trim();
+        if (s.startsWith("[") || s.startsWith("{")) {
+          try {
+            cookies = normalizeExportCookies(JSON.parse(s));
+          } catch {
+            results.push({ index: row.index, accountId, action: "failed", error: "Invalid JSON in cookies." });
+            continue;
+          }
+        } else if (s) {
+          cookies = parseCookieHeaderString(s);
+        }
+      } else if (Array.isArray(item.cookies)) {
+        cookies = normalizeExportCookies(item.cookies);
+      }
+
+      if (cookies.length === 0 && !item.gpmProfile && !item.cdpUrl) {
+        results.push({
+          index: row.index,
+          accountId,
+          ...(item.label ? { label: item.label } : {}),
+          action: "failed",
+          error: "Account entry has no valid cookies, gpmProfile, or cdpUrl.",
+        });
+        continue;
+      }
+
+      let resolvedProxy: string | undefined;
+      let resolvedVideoProxy: string | undefined;
+      try {
+        resolvedProxy = item.proxy !== undefined ? normalizeOptionalProxyValue(item.proxy) : defaultProxy;
+        resolvedVideoProxy =
+          item.videoProxy !== undefined
+            ? normalizeOptionalProxyValue(item.videoProxy)
+            : (resolvedProxy ?? defaultVideoProxy);
+      } catch (err) {
+        results.push({
+          index: row.index,
+          accountId,
+          ...(item.label ? { label: item.label } : {}),
+          action: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      const now = Date.now();
+      const willUpdate = existingIds.has(accountId);
+      const connectionStatus: AccountConnectionStatus =
+        cookies.length > 0 ? "connected" : (item.status ?? (item.gpmProfile || item.cdpUrl ? "unverified" : "needs_login"));
+
+      if (cookies.length > 0) {
+        stagedWrites.push({ id: accountId, cookies, importedAt: now });
+      }
+      upsertEntries.push({
+        id: accountId,
+        label: item.label?.trim() || accountId,
+        ...(item.browserMode ? { browserMode: item.browserMode } : {}),
+        connectionStatus,
+        ...(resolvedProxy !== undefined ? { proxy: resolvedProxy } : {}),
+        ...(resolvedVideoProxy !== undefined ? { videoProxy: resolvedVideoProxy } : {}),
+        ...(item.gpmProfile ? { gpmProfile: item.gpmProfile } : {}),
+        ...(item.cdpUrl ? { cdpUrl: item.cdpUrl } : {}),
+        ...(item.viewerId ? { viewerId: item.viewerId } : {}),
+        ...(item.inviteCode ? { inviteCode: item.inviteCode } : {}),
+        ...(cookies.length > 0
+          ? {
+              sessionData: {
+                importedAt: now,
+                cookieCount: cookies.length,
+                source: "bulk-import",
+                credentialHash: hashCredentialFingerprint(cookies),
+              },
+            }
+          : {}),
+      });
+      upsertResultIndex.push(results.length);
+      results.push({
+        index: row.index,
+        accountId,
+        label: item.label?.trim() || accountId,
+        action: willUpdate ? "updated" : "added",
+        ...(cookies.length > 0 ? { cookieCount: cookies.length } : {}),
+      });
+    }
+
+    if (!dryRun && upsertEntries.length > 0) {
+      await Promise.all(
+        stagedWrites.map((entry) => this.browsers.stagePendingCookies(entry.id, entry.cookies, entry.importedAt)),
+      );
+      const outcomes = await this.store.bulkUpsertAccounts(upsertEntries, { overwrite, skipExisting });
+      for (let i = 0; i < outcomes.length; i += 1) {
+        const resIdx = upsertResultIndex[i]!;
+        results[resIdx]!.action = outcomes[i]!.action;
+      }
+      if (overwrite) {
+        await Promise.all(
+          upsertEntries
+            .filter((_, idx) => outcomes[idx]?.action === "updated")
+            .map((entry) => this.browsers.closeProfileSessions(entry.id).catch(() => undefined)),
+        );
+      }
+    }
+
+    const added = results.filter((r) => r.action === "added").length;
+    const updated = results.filter((r) => r.action === "updated").length;
+    const skipped = results.filter((r) => r.action === "skipped").length;
+    const failed = results.filter((r) => r.action === "failed").length;
+    return {
+      total: results.length,
+      added,
+      updated,
+      skipped,
+      failed,
+      dryRun,
+      results,
+      message: dryRun
+        ? `Dry-run validated ${results.length} Muse AI account(s): ${added} to add, ${updated} to update, ${skipped} skipped, ${failed} failed.`
+        : `Imported Muse AI accounts: ${added} added, ${updated} updated, ${skipped} skipped, ${failed} failed.`,
     };
   }
 
@@ -955,20 +1285,26 @@ export class MuseService {
       combinedLoads.set(id, Math.max(combinedLoads.get(id) ?? 0, count));
     }
     const limits = this.getConcurrencyLimits();
+    const kind: "image" | "video" = forVideo ? "video" : "image";
     if (preferLeastLoaded && combinedLoads.size >= limits.maxBrowsers) {
+      const now = Date.now();
+      await this.store.reactivateExpiredLimits(now).catch(() => undefined);
       const file = await this.store.listAccounts();
       const warmCandidates = file.accounts.filter(
         (item) =>
           combinedLoads.has(item.id) &&
           item.connectionStatus === "connected" &&
-          (!forVideo || !isVideoUnavailable(item)),
+          (!forVideo || !isVideoUnavailable(item)) &&
+          !isMuseAccountLimitedForKind(item.quota, kind, now),
       );
       if (warmCandidates.length >= limits.maxBrowsers) {
         warmCandidates.sort((a, b) => {
           const diff = (combinedLoads.get(a.id) ?? 0) - (combinedLoads.get(b.id) ?? 0);
           return diff !== 0 ? diff : a.id.localeCompare(b.id);
         });
-        return warmCandidates[0]!;
+        const picked = warmCandidates[0]!;
+        this.store.markAccountDispatched(picked.id, kind);
+        return picked;
       }
     }
 
@@ -1468,10 +1804,13 @@ export class MuseService {
     try {
       const initialJob = await this.store.getJob(jobId);
       const pollTimeoutMs = this.clipWait.pollTimeoutMs ?? (initialJob.kind === "video" ? 360_000 : 240_000);
-      const deadline = Date.now() + pollTimeoutMs;
+      const emptyNewThreadMs = this.clipWait.emptyNewThreadMs ?? CLIP_WAIT.emptyNewThreadMs;
+      const monitorStartedAt = Date.now();
+      const deadline = monitorStartedAt + pollTimeoutMs;
       let before = beforeAssistantCount;
       let reopen = reopenThreadOnPollBrowser;
       let forceReopenNext = false;
+      let checkedThreadRecovery = false;
 
       while (Date.now() < deadline) {
         const tickResult = await this.browsers.runExclusive(accountId, async () => {
@@ -1525,6 +1864,29 @@ export class MuseService {
             return "continue_now" as const;
           }
           if (next !== "waiting") return "done" as const;
+          const stuckOnEmptyNewThread =
+            !threadIdOf(job.threadUrl) &&
+            !(job.reply && job.reply.trim().length > 0) &&
+            job.mediaUrls.length === 0 &&
+            !outcome.pendingVideoCard &&
+            Date.now() - monitorStartedAt >= emptyNewThreadMs;
+          if (stuckOnEmptyNewThread) {
+            if (!checkedThreadRecovery) {
+              checkedThreadRecovery = true;
+              const recoveredThread = await this.findThreadOf(page, job.prompt).catch(() => null);
+              if (recoveredThread) {
+                job.threadUrl = recoveredThread;
+                await this.store.saveJob(job);
+                await this.driver.openChat(page, this.museUrl, recoveredThread).catch(() => undefined);
+                return "continue_now" as const;
+              }
+            }
+            await this.failJob(job, {
+              code: "timeout",
+              message: "Muse AI stayed on /thread/new with no reply or thread ID; failing fast so another account can retry.",
+            });
+            return "done" as const;
+          }
           return outcome.finished ? ("sleep_clip" as const) : ("sleep_tick" as const);
         });
 
@@ -1533,7 +1895,7 @@ export class MuseService {
         const sleepMs =
           tickResult === "sleep_clip"
             ? Math.min(this.clipWait.recheckMs, Math.max(0, deadline - Date.now()))
-            : Math.min(2_500, Math.max(0, deadline - Date.now()));
+            : Math.min(2_500, Math.max(25, emptyNewThreadMs), Math.max(0, deadline - Date.now()));
         if (sleepMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
         }
@@ -1860,7 +2222,7 @@ export class MuseService {
 /** A job that will not change any more. */
 const ENDED = new Set<string>(["completed", "failed", "needs_approval"]);
 /** Wait cadences and failure thresholds for pending Muse video jobs. */
-export const CLIP_WAIT = { recheckMs: 20_000, notFoundMs: 120_000, staticNoCardMs: 45_000 } as const;
+export const CLIP_WAIT = { recheckMs: 20_000, notFoundMs: 120_000, staticNoCardMs: 45_000, emptyNewThreadMs: 45_000 } as const;
 /** The thread id of a Muse URL (null for the home or a new chat). */
 function pageUrlOf(page: MusePage): string {
   try {

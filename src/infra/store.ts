@@ -7,6 +7,16 @@ import { MuseError } from "../domain/errors.js";
 import { validateAccountId, validateJobId, validateLocalCdpUrl } from "../domain/paths.js";
 import { isExplicitNoProxy, parseProxyConfig } from "../domain/proxy.js";
 import { isVideoRegionRefusal, isVideoUnavailable } from "../domain/video-access.js";
+import {
+  buildRuntimeMuseQuotaLimit,
+  getMuseAccountUsageScore,
+  getMuseNextAvailableAtMs,
+  isMuseAccountLimitedForKind,
+  isMuseBucketLimited,
+  normalizeResetAtIso,
+  reactivateExpiredMuseQuota,
+  type MuseQuotaInfo,
+} from "../muse/quota-parser.js";
 import type {
   AccountConnectionStatus,
   AccountOptions,
@@ -38,6 +48,8 @@ export class MuseStore {
   private readonly accountsFile: string;
   private readonly accountsLockFile: string;
   private readonly mutex = new KeyedMutex();
+  private dispatchSeqCounter = 0;
+  private readonly lastDispatchedSeq = new Map<string, number>();
 
   constructor(dataDir: string = resolveDefaultDataDir()) {
     this.dataDir = path.resolve(dataDir);
@@ -173,6 +185,110 @@ export class MuseStore {
     });
   }
 
+  /** Atomically adds or updates multiple accounts in a single accounts.json write (for bulk import). */
+  async bulkUpsertAccounts(
+    entries: Array<{
+      id: string;
+      label?: string;
+      browserMode?: AccountRecord["browserMode"];
+      connectionStatus?: AccountConnectionStatus;
+      proxy?: string;
+      videoProxy?: string;
+      gpmProfile?: string;
+      cdpUrl?: string;
+      viewerId?: string;
+      inviteCode?: string;
+      sessionData?: Record<string, unknown>;
+    }>,
+    options: { overwrite?: boolean; skipExisting?: boolean } = {},
+  ): Promise<Array<{ id: string; action: "added" | "updated" | "skipped" }>> {
+    const overwrite = Boolean(options.overwrite);
+    const skipExisting = options.skipExisting !== false && !overwrite;
+    return this.withAccountsLock(async () => {
+      const file = await this.readNormalizedAccounts();
+      const byId = new Map<string, AccountRecord>(file.accounts.map((acc) => [acc.id, acc]));
+      const outcomes: Array<{ id: string; action: "added" | "updated" | "skipped" }> = [];
+      let changed = false;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const createdDirs: string[] = [];
+
+      for (const entry of entries) {
+        const id = validateAccountId(entry.id);
+        const existing = byId.get(id);
+        if (existing) {
+          if (skipExisting && !overwrite) {
+            outcomes.push({ id, action: "skipped" });
+            continue;
+          }
+          if (entry.label?.trim()) existing.label = entry.label.trim();
+          if (entry.browserMode) existing.browserMode = entry.browserMode;
+          if (entry.connectionStatus) {
+            existing.connectionStatus = entry.connectionStatus;
+            if (entry.connectionStatus === "connected") {
+              existing.headlessAfterLogin = true;
+              existing.lastVerifiedAt = nowIso;
+            }
+          }
+          if (entry.proxy !== undefined) {
+            if (entry.proxy) existing.proxy = entry.proxy;
+            else delete existing.proxy;
+          }
+          if (entry.videoProxy !== undefined) {
+            if (entry.videoProxy) existing.videoProxy = entry.videoProxy;
+            else delete existing.videoProxy;
+          }
+          if (entry.gpmProfile) {
+            existing.gpmProfile = entry.gpmProfile;
+            existing.browserMode = "attach_cdp";
+          }
+          if (entry.cdpUrl) existing.cdpUrl = entry.cdpUrl;
+          if (entry.viewerId) existing.viewerId = entry.viewerId;
+          if (entry.inviteCode) existing.inviteCode = entry.inviteCode;
+          if (entry.sessionData) {
+            (existing as AccountRecord & { sessionData?: Record<string, unknown>; updatedAt?: number }).sessionData =
+              entry.sessionData;
+            (existing as AccountRecord & { updatedAt?: number }).updatedAt = nowMs;
+          }
+          outcomes.push({ id, action: "updated" });
+          changed = true;
+          continue;
+        }
+
+        const record: AccountRecord & { sessionData?: Record<string, unknown>; updatedAt?: number } = {
+          id,
+          label: entry.label?.trim() || id,
+          createdAt: nowIso,
+          browserMode: entry.gpmProfile ? "attach_cdp" : (entry.browserMode ?? "managed"),
+          connectionStatus: entry.connectionStatus ?? "unverified",
+          ...(entry.connectionStatus === "connected" ? { headlessAfterLogin: true, lastVerifiedAt: nowIso } : {}),
+          ...(entry.cdpUrl ? { cdpUrl: entry.cdpUrl } : {}),
+          ...(entry.gpmProfile ? { gpmProfile: entry.gpmProfile } : {}),
+          ...(entry.proxy ? { proxy: entry.proxy } : {}),
+          ...(entry.videoProxy ? { videoProxy: entry.videoProxy } : {}),
+          ...(entry.viewerId ? { viewerId: entry.viewerId } : {}),
+          ...(entry.inviteCode ? { inviteCode: entry.inviteCode } : {}),
+          ...(entry.sessionData ? { sessionData: entry.sessionData } : {}),
+          updatedAt: nowMs,
+        };
+        file.accounts.push(record);
+        byId.set(id, record);
+        if (!file.defaultAccountId) {
+          file.defaultAccountId = id;
+        }
+        createdDirs.push(this.profileDir(id));
+        outcomes.push({ id, action: "added" });
+        changed = true;
+      }
+
+      if (changed) {
+        await atomicWriteJson(this.accountsFile, file);
+      }
+      await Promise.all(createdDirs.map((dir) => mkdir(dir, { recursive: true })));
+      return outcomes;
+    });
+  }
+
   async markAccountStatus(
     accountId: string,
     connectionStatus: AccountConnectionStatus,
@@ -247,6 +363,88 @@ export class MuseStore {
     return account;
   }
 
+  /** Record a monotonic dispatch sequence so auto-selection rotates smoothly across healthy accounts. */
+  markAccountDispatched(accountId: string, kind: "image" | "video" = "image"): void {
+    this.dispatchSeqCounter += 1;
+    this.lastDispatchedSeq.set(`${kind}:${accountId}`, this.dispatchSeqCounter);
+    this.lastDispatchedSeq.set(accountId, this.dispatchSeqCounter);
+  }
+
+  /** Reactivate any accounts whose temporary/weekly limit reset time has passed, persisting updates to accounts.json. */
+  async reactivateExpiredLimits(now = Date.now()): Promise<string[]> {
+    return this.withAccountsLock(async () => {
+      const file = await this.readNormalizedAccounts();
+      const reactivatedIds: string[] = [];
+      let changed = false;
+      for (const account of file.accounts) {
+        if (!account.quota) continue;
+        const res = reactivateExpiredMuseQuota(account.quota, now);
+        if (res.changed) {
+          account.quota = res.quota ?? null;
+          changed = true;
+        }
+        if (res.reactivated) {
+          reactivatedIds.push(account.id);
+        }
+      }
+      if (changed) {
+        await atomicWriteJson(this.accountsFile, file);
+      }
+      return reactivatedIds;
+    });
+  }
+
+  /** Persist a freshly checked quota snapshot onto an account, preserving an unexpired runtime weeklyVideoLimit. */
+  async setAccountQuota(accountId: string, quota: MuseQuotaInfo, now = Date.now()): Promise<void> {
+    await this.withAccountsLock(async () => {
+      const id = validateAccountId(accountId);
+      const file = await this.readNormalizedAccounts();
+      const account = file.accounts.find((item) => item.id === id);
+      if (!account) return;
+
+      let effectiveQuota = quota;
+      const prevVideoLimit = account.quota?.weeklyVideoLimit;
+      const prevRefMs =
+        typeof account.quota?.checkedAt === "number" && Number.isFinite(account.quota.checkedAt)
+          ? account.quota.checkedAt
+          : now;
+      if (!quota.weeklyVideoLimit && isMuseBucketLimited(prevVideoLimit, now, prevRefMs)) {
+        const resetAt =
+          normalizeResetAtIso(prevVideoLimit?.resetAt, prevRefMs) ??
+          quota.weeklyLimit?.resetAt ??
+          quota.resetAt ??
+          null;
+        const mergedSummary = quota.rawSummary
+          ? `${quota.rawSummary} · Video weekly: limit reached (images OK)`
+          : "Video weekly: limit reached (images OK)";
+        effectiveQuota = {
+          ...quota,
+          weeklyVideoLimit: { ...prevVideoLimit!, resetAt },
+          rawSummary: mergedSummary,
+        };
+      }
+      account.quota = effectiveQuota;
+      await atomicWriteJson(this.accountsFile, file);
+    });
+  }
+
+  /** Persist a runtime quota/limit failure onto an account with a normalized ISO resetAt timestamp. */
+  async recordRuntimeQuotaLimit(
+    accountId: string,
+    reasonMsg: string,
+    kind: "image" | "video" = "image",
+    now = Date.now(),
+  ): Promise<void> {
+    await this.withAccountsLock(async () => {
+      const id = validateAccountId(accountId);
+      const file = await this.readNormalizedAccounts();
+      const account = file.accounts.find((item) => item.id === id);
+      if (!account) return;
+      account.quota = buildRuntimeMuseQuotaLimit(account.quota, reasonMsg, kind, now);
+      await atomicWriteJson(this.accountsFile, file);
+    });
+  }
+
   async selectConnectedAccount(
     options: {
       accountId?: string;
@@ -254,21 +452,27 @@ export class MuseStore {
       preferLeastLoaded?: boolean;
       /** the account makes a clip: one Muse refused clips for lately is never picked (video-access.ts) */
       forVideo?: boolean;
+      now?: number;
     } = {},
   ): Promise<AccountRecord> {
+    const now = options.now ?? Date.now();
+    const kind: "image" | "video" = options.forVideo ? "video" : "image";
     const raw = options.accountId?.trim();
     const isAuto = raw?.toLowerCase() === "auto";
     if (raw && !isAuto) {
+      await this.reactivateExpiredLimits(now).catch(() => undefined);
       const named = await this.requireConnectedAccount(raw);
       if (options.forVideo && isVideoUnavailable(named)) throw videoRefusedError([named]);
+      this.markAccountDispatched(named.id, kind);
       return named;
     }
 
+    await this.reactivateExpiredLimits(now).catch(() => undefined);
     const file = await this.listAccounts();
     const signedIn = file.accounts.filter((item) => item.connectionStatus === "connected");
-    const connected = options.forVideo ? signedIn.filter((item) => !isVideoUnavailable(item)) : signedIn;
-    if (options.forVideo && signedIn.length > 0 && connected.length === 0) throw videoRefusedError(signedIn);
-    if (connected.length === 0) {
+    const regionEligible = options.forVideo ? signedIn.filter((item) => !isVideoUnavailable(item)) : signedIn;
+    if (options.forVideo && signedIn.length > 0 && regionEligible.length === 0) throw videoRefusedError(signedIn);
+    if (regionEligible.length === 0) {
       if (file.accounts.length === 0) {
         throw new MuseError("needs_login", "No Muse AI account is connected yet.", [
           "Call muse_account_login to sign in to Meta Muse (https://muse.ai).",
@@ -282,20 +486,51 @@ export class MuseStore {
       );
     }
 
-    if (!isAuto && !options.preferLeastLoaded) {
-      return connected.find((item) => item.id === file.defaultAccountId) ?? connected[0]!;
+    // Strictly exclude accounts whose limit is currently active for `kind`.
+    const connected = regionEligible.filter((item) => !isMuseAccountLimitedForKind(item.quota, kind, now));
+    if (connected.length === 0) {
+      let earliestResetMs: number | null = null;
+      for (const acc of regionEligible) {
+        const nextAvail = getMuseNextAvailableAtMs(acc.quota, kind, now);
+        if (nextAvail !== null && (earliestResetMs === null || nextAvail < earliestResetMs)) {
+          earliestResetMs = nextAvail;
+        }
+      }
+      const resetNote = earliestResetMs ? ` Earliest auto-reactivation at ${new Date(earliestResetMs).toISOString()}.` : "";
+      throw new MuseError(
+        "quota_exceeded",
+        `All ${regionEligible.length} connected Muse AI account(s) have reached their ${kind} limit.${resetNote}`,
+        [
+          "Wait until the limit reset time elapses (accounts reactivate automatically) or add/enable another Muse AI account.",
+        ],
+      );
     }
 
     const defaultId = file.defaultAccountId;
+    const seqOf = (id: string): number =>
+      this.lastDispatchedSeq.get(`${kind}:${id}`) ?? this.lastDispatchedSeq.get(id) ?? 0;
+
     const sorted = [...connected].sort((left, right) => {
-      const leftLoad = options.busyCounts?.get(left.id) ?? 0;
-      const rightLoad = options.busyCounts?.get(right.id) ?? 0;
-      if (leftLoad !== rightLoad) return leftLoad - rightLoad;
+      if (isAuto || options.preferLeastLoaded) {
+        const leftLoad = options.busyCounts?.get(left.id) ?? 0;
+        const rightLoad = options.busyCounts?.get(right.id) ?? 0;
+        if (leftLoad !== rightLoad) return leftLoad - rightLoad;
+      }
+      const leftScore = getMuseAccountUsageScore(left.quota);
+      const rightScore = getMuseAccountUsageScore(right.quota);
+      if (leftScore.healthTier !== rightScore.healthTier) return leftScore.healthTier - rightScore.healthTier;
+      const seqDiff = seqOf(left.id) - seqOf(right.id);
+      if (seqDiff !== 0) return seqDiff;
+      if (leftScore.percentUsed !== null && rightScore.percentUsed !== null && leftScore.percentUsed !== rightScore.percentUsed) {
+        return leftScore.percentUsed - rightScore.percentUsed;
+      }
       if (left.id === defaultId && right.id !== defaultId) return -1;
       if (right.id === defaultId && left.id !== defaultId) return 1;
       return left.id.localeCompare(right.id);
     });
-    return sorted[0]!;
+    const picked = sorted[0]!;
+    this.markAccountDispatched(picked.id, kind);
+    return picked;
   }
 
   async setDefaultAccount(accountId: string): Promise<{ account: AccountRecord; previousDefaultAccountId?: string }> {
@@ -476,6 +711,7 @@ export class MuseStore {
     job.updatedAt = new Date().toISOString();
     await atomicWriteJson(this.jobFile(job.id), job);
     await this.noteVideoOutcome(job).catch(() => undefined);
+    await this.noteQuotaOutcome(job).catch(() => undefined);
     return job;
   }
 
@@ -524,6 +760,20 @@ export class MuseStore {
       if (file.accounts.find((item) => item.id === job.accountId)?.videoUnavailableAt) await this.setVideoUnavailable(job.accountId, null);
       if (file.accounts.find((item) => item.id === job.accountId)?.videoAutoResetAt) await this.setVideoAutoReset(job.accountId, null);
     }
+  }
+
+  /** A failed job with a quota/rate-limit error records the appropriate limit bucket + ISO resetAt on its account. */
+  private async noteQuotaOutcome(job: MuseJob): Promise<void> {
+    if (job.status !== "failed") return;
+    const text = `${job.error ?? ""} ${job.reply ?? ""}`.trim();
+    const isLimitError =
+      job.errorCode === "quota_exceeded" ||
+      /(?:temporary|temporarily|rate[\s_-]*limit|weekly\s+video(?:\s+generation)?\s+limit|weekly\s+limit|out\s+of\s+credits|quota\s+exceeded|gioi\s*han\s*(?:tam\s*thoi|hang\s*tuan|video))/i.test(
+        text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0110\u0111]/g, "d"),
+      );
+    if (!isLimitError) return;
+    const kind: "image" | "video" = job.kind === "video" ? "video" : "image";
+    await this.recordRuntimeQuotaLimit(job.accountId, job.error ?? job.reply ?? "Quota exhausted", kind);
   }
 
   /** The latest job made for a caller's request key that did not fail; null when none. */

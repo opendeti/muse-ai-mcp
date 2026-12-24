@@ -11,6 +11,8 @@ import {
   accountProxyOutputSchema,
   accountQuotaBulkOutputSchema,
   accountQuotaOutputSchema,
+  accountsExportOutputSchema,
+  accountsImportOutputSchema,
   accountStatusOutputSchema,
   doctorOutputSchema,
   errorResult,
@@ -20,6 +22,7 @@ import {
   resetMuseOutputSchema,
   setDefaultAccountOutputSchema,
   structuredOk,
+  transferredCookieSchema,
 } from "../schemas.js";
 
 export function registerAccountTools(server: McpServer, muse: MuseService): void {
@@ -407,6 +410,116 @@ export function registerAccountTools(server: McpServer, muse: MuseService): void
         const result = await muse.checkAccountsQuotaBulk({
           ...(accountIds ? { accountIds } : {}),
           concurrency,
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_export_accounts",
+    {
+      title: "Bulk Export Muse AI Accounts",
+      description:
+        "Bulk export Muse AI accounts (including cookies from pending-cookies or live Chromium profiles, proxies, labels, and invite codes) to a portable deti-muse-accounts.v1 JSON, JSONL, or TXT file.",
+      inputSchema: {
+        accountIds: z.array(accountIdSchema).optional().describe("Optional subset of account IDs to export; omits to export all accounts."),
+        outputPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Absolute file path to write the export file (recommended when includeCookies=true so secrets stay on disk)."),
+        format: z.enum(["json", "jsonl", "txt"]).default("json").describe("Export format: json (default), jsonl, or pipe-delimited txt."),
+        includeCookies: z.boolean().default(true).describe("Include Muse/Meta cookies for portable re-import (default true)."),
+        includeSecrets: z.boolean().default(true).describe("Include full proxy credentials in exported file (default true; masked when false)."),
+        extractFromBrowser: z
+          .boolean()
+          .default(true)
+          .describe("When pending-cookies was already consumed, read live cookies from each account's local Chromium profile in parallel."),
+        concurrency: z.number().int().min(1).max(10).default(6).describe("Max parallel browser workers when extracting live profile cookies."),
+      },
+      outputSchema: accountsExportOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ accountIds, outputPath, format, includeCookies, includeSecrets, extractFromBrowser, concurrency }) => {
+      try {
+        const result = await muse.exportAccountsBulk({
+          ...(accountIds ? { accountIds } : {}),
+          ...(outputPath ? { outputPath } : {}),
+          format,
+          includeCookies,
+          includeSecrets,
+          extractFromBrowser,
+          concurrency,
+          returnInline: !outputPath && !includeCookies,
+        });
+        return structuredOk({ ...result });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "muse_import_accounts",
+    {
+      title: "Bulk Import Muse AI Accounts",
+      description:
+        "Bulk import Muse AI accounts (with cookies, proxy, videoProxy, label, gpmProfile, or cdpUrl) from a deti-muse-accounts.v1 JSON/JSONL/TXT file, raw text, or structured items array in a single atomic operation.",
+      inputSchema: {
+        filePath: z.string().min(1).optional().describe("Absolute path to a .json, .jsonl, or .txt accounts export file."),
+        rawText: z.string().min(1).optional().describe("Inline JSON, JSONL, or pipe-delimited accounts text."),
+        accounts: z
+          .array(
+            z.object({
+              accountId: z.string().min(1).max(48).optional(),
+              label: z.string().min(1).max(100).optional(),
+              cookies: z.union([z.array(transferredCookieSchema), z.string()]).optional(),
+              proxy: optionalProxySchema,
+              videoProxy: optionalProxySchema,
+              gpmProfile: z.string().min(1).max(120).optional(),
+              cdpUrl: z.string().max(200).optional(),
+              viewerId: z.string().optional(),
+              inviteCode: z.string().optional(),
+              browserMode: z.enum(["extension", "managed", "attach_cdp"]).optional(),
+              status: z.enum(["connected", "needs_login", "unverified"]).optional(),
+            }),
+          )
+          .max(500)
+          .optional()
+          .describe("Structured list of accounts to import."),
+        defaultProxy: optionalProxySchema.describe("Default proxy applied to accounts without their own proxy."),
+        defaultVideoProxy: optionalProxySchema.describe("Default videoProxy applied to accounts without their own videoProxy."),
+        skipExisting: z.boolean().default(true).describe("Skip accounts whose accountId already exists (default true)."),
+        overwrite: z.boolean().default(false).describe("Overwrite cookies/proxy/label on existing accounts with matching accountId."),
+        dryRun: z.boolean().default(false).describe("Validate payload and preview add/update/skip counts without writing."),
+      },
+      outputSchema: accountsImportOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ filePath, rawText, accounts, defaultProxy, defaultVideoProxy, skipExisting, overwrite, dryRun }) => {
+      try {
+        const result = await muse.importAccountsBulk({
+          ...(filePath ? { filePath } : {}),
+          ...(rawText ? { rawText } : {}),
+          ...(accounts ? { accounts } : {}),
+          ...(defaultProxy !== undefined ? { defaultProxy } : {}),
+          ...(defaultVideoProxy !== undefined ? { defaultVideoProxy } : {}),
+          skipExisting,
+          overwrite,
+          dryRun,
         });
         return structuredOk({ ...result });
       } catch (error) {

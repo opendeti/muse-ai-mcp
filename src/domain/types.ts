@@ -1,3 +1,5 @@
+import type { MuseQuotaInfo } from "../muse/quota-parser.js";
+
 export type AccountConnectionStatus = "connected" | "needs_login" | "unverified";
 export type BrowserMode = "extension" | "managed" | "attach_cdp";
 
@@ -5,12 +7,12 @@ export interface TransferredCookie {
   name: string;
   value: string;
   domain: string;
-  path?: string;
-  hostOnly?: boolean;
-  secure?: boolean;
-  httpOnly?: boolean;
-  sameSite?: "no_restriction" | "lax" | "strict" | "unspecified";
-  expirationDate?: number;
+  path?: string | undefined;
+  hostOnly?: boolean | undefined;
+  secure?: boolean | undefined;
+  httpOnly?: boolean | undefined;
+  sameSite?: "no_restriction" | "lax" | "strict" | "unspecified" | undefined;
+  expirationDate?: number | undefined;
 }
 
 export interface TransferredBrowserSession {
@@ -62,6 +64,7 @@ export interface AccountRecord {
   viewerId?: string;
   inviteCode?: string;
   invite?: AccountInviteInfo;
+  quota?: MuseQuotaInfo | null;
   headlessAfterLogin?: boolean;
   cdpUrl?: string;
   gpmProfile?: string;
@@ -382,5 +385,78 @@ export interface AccountQuotaBulkResult {
   authError: number;
   failed: number;
   results: AccountQuotaBulkItem[];
+  message: string;
+}
+
+export type AccountExportFormat = "json" | "jsonl" | "txt";
+
+export interface AccountExportEntry {
+  accountId: string;
+  label: string;
+  enabled: boolean;
+  status: AccountConnectionStatus;
+  browserMode: BrowserMode;
+  proxy?: string;
+  videoProxy?: string;
+  gpmProfile?: string;
+  cdpUrl?: string;
+  viewerId?: string;
+  inviteCode?: string;
+  lastVerifiedAt?: string;
+  cookies?: TransferredCookie[];
+}
+
+export interface AccountsExportBundle {
+  format: "deti-muse-accounts.v1";
+  version: 1;
+  provider: "muse-ai";
+  exportedAt: string;
+  defaultAccountId?: string;
+  count: number;
+  accounts: AccountExportEntry[];
+}
+
+export interface AccountsExportResult {
+  format: AccountExportFormat;
+  outputPath?: string;
+  total: number;
+  cookiesExported: number;
+  cookiesMissing: number;
+  accountIds: string[];
+  accounts?: AccountExportEntry[];
+  message: string;
+}
+
+export interface AccountImportInputItem {
+  accountId?: string | undefined;
+  label?: string | undefined;
+  cookies?: TransferredCookie[] | string | undefined;
+  proxy?: string | undefined;
+  videoProxy?: string | undefined;
+  gpmProfile?: string | undefined;
+  cdpUrl?: string | undefined;
+  viewerId?: string | undefined;
+  inviteCode?: string | undefined;
+  browserMode?: BrowserMode | undefined;
+  status?: AccountConnectionStatus | undefined;
+}
+
+export interface AccountsImportItemResult {
+  index: number;
+  accountId?: string;
+  label?: string;
+  action: "added" | "updated" | "skipped" | "failed";
+  cookieCount?: number;
+  error?: string;
+}
+
+export interface AccountsImportResult {
+  total: number;
+  added: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  dryRun: boolean;
+  results: AccountsImportItemResult[];
   message: string;
 }
