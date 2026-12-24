@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.7
+
+- Feat: read the full Muse AI **Usage / Mức sử dụng** panel (both English and Vietnamese) via Next.js RSC `subscription` payload and Settings DOM fallback (`weeklyLimit` % used + reset date, `temporaryLimit`, `weeklyVideoLimit` keeping images usable, and `totalTokens` additional token balance).
+- Feat: automatically capture and persist per-account invite codes (`inviteCode` and `invite` usage counters from `/api/hatch/invite`) on login, status check, and single/bulk quota checks, and expose them via `muse_list_accounts`, `muse_account_status`, `muse_account_quota`, and `muse_account_quota_bulk`.
+- Feat: add CLI `account quota [--account <id>|--all [--concurrency N]]` command.
+
 ## 1.0.6
 
 - Feat: migrate plugin manifest, tool schemas, CLI, and prompt hints exclusively to **Muse Image 2** (`muse-image-2`) and **Muse Video 2** (`muse-video-2`), adding `durationSeconds` (`4`–`30`s) for video generation and `21:9` aspect ratio support.

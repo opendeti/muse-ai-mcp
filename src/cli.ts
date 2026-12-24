@@ -101,6 +101,23 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "account" && sub === "quota") {
+      const accountId = optionValue(args, "--account");
+      const checkAll = args.includes("--all");
+      if (checkAll) {
+        const concurrencyRaw = optionValue(args, "--concurrency");
+        const concurrency = concurrencyRaw ? Number.parseInt(concurrencyRaw, 10) : undefined;
+        const res = await muse.checkAccountsQuotaBulk({
+          ...(concurrency !== undefined && Number.isFinite(concurrency) ? { concurrency } : {}),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const res = await muse.checkAccountQuota(accountId);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
     if (command === "account" && (sub === "connect" || sub === "login")) {
       const accountId = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
       const waitRaw = optionValue(args, "--wait");

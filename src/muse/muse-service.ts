@@ -33,7 +33,12 @@ import { detectFfprobeAvailable } from "../infra/media-probe.js";
 import type { MuseStore } from "../infra/store.js";
 import { PACKAGE_VERSION, SERVER_NAME } from "../version.js";
 import { probeMuseAuth, requireMuseSession } from "./access-detector.js";
-import { runMuseAccountQuotaCheck, runMuseAttachBrowser, verifyAndSyncMuseSession } from "./quota-checker.js";
+import {
+  fetchMuseInviteOnPage,
+  runMuseAccountQuotaCheck,
+  runMuseAttachBrowser,
+  verifyAndSyncMuseSession,
+} from "./quota-checker.js";
 import { runSubmitWithComposerRecovery } from "./composer-wait.js";
 import { closeMediaLightboxIfOpen, evaluatePendingClipFailure, revealLazyVideoUrlsInChat } from "./video-card.js";
 import { downloadOriginals, verifiedCache } from "./image-original.js";
@@ -202,6 +207,8 @@ export class MuseService {
         busy: (this.activeOperations.get(item.id) ?? 0) > 0,
         pendingLogin: this.pendingLogins.has(item.id),
         ...(item.viewerId ? { viewerId: item.viewerId } : {}),
+        ...(item.inviteCode ? { inviteCode: item.inviteCode } : item.invite?.code ? { inviteCode: item.invite.code } : {}),
+        ...(item.invite ? { invite: item.invite } : {}),
         ...(item.lastVerifiedAt ? { lastVerifiedAt: item.lastVerifiedAt } : {}),
         browserMode: item.browserMode,
         ...(maskedProxy ? { proxy: maskedProxy } : {}),
@@ -338,8 +345,10 @@ export class MuseService {
         proxy !== undefined ? { proxy } : {},
       );
       const probe = await probeMuseAuth(page, this.museUrl);
+      const invite = probe.ok ? await fetchMuseInviteOnPage(page).catch(() => null) : null;
       await this.store.markAccountStatus(account.id, probe.ok ? "connected" : "needs_login", {
         ...(probe.viewerId ? { viewerId: probe.viewerId } : {}),
+        ...(invite ? { invite } : {}),
         lastLoginUrl: probe.url,
         ...(probe.ok ? { makeDefault: true } : {}),
       });
@@ -371,8 +380,10 @@ export class MuseService {
       await this.browsers.runExclusive(account.id, async () => {
         const page = await this.browsers.pageFor(account.id);
         const probe = await probeMuseAuth(page, this.museUrl);
+        const invite = probe.ok ? await fetchMuseInviteOnPage(page).catch(() => null) : null;
         await this.store.markAccountStatus(account.id, probe.ok ? "connected" : "needs_login", {
           ...(probe.viewerId ? { viewerId: probe.viewerId } : {}),
+          ...(invite ? { invite } : {}),
           lastLoginUrl: probe.url,
         });
       });
@@ -818,6 +829,12 @@ export class MuseService {
             source: q.source,
             ...(q.rawSummary !== undefined ? { rawSummary: q.rawSummary } : {}),
             ...(q.error !== undefined ? { error: q.error } : {}),
+            ...(q.weeklyLimit !== undefined ? { weeklyLimit: q.weeklyLimit } : {}),
+            ...(q.temporaryLimit !== undefined ? { temporaryLimit: q.temporaryLimit } : {}),
+            ...(q.weeklyVideoLimit !== undefined ? { weeklyVideoLimit: q.weeklyVideoLimit } : {}),
+            ...(q.totalTokens !== undefined ? { totalTokens: q.totalTokens } : {}),
+            ...(outcome.inviteCode ? { inviteCode: outcome.inviteCode } : {}),
+            ...(outcome.invite ? { invite: outcome.invite } : {}),
           };
         } catch (error) {
           results[idx] = {

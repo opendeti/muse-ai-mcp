@@ -40,6 +40,17 @@ export interface BridgeStatus {
   pendingAccounts?: PendingBridgeAccount[];
 }
 
+export interface AccountInviteInfo {
+  code: string;
+  state?: string | null;
+  useCount?: number | null;
+  maxUses?: number | null;
+  usesLeft?: number | null;
+  hasRedeemedInviteCode?: boolean | null;
+  inviteLink?: string | null;
+  checkedAt?: number;
+}
+
 export interface AccountRecord {
   id: string;
   label: string;
@@ -49,6 +60,8 @@ export interface AccountRecord {
   lastVerifiedAt?: string;
   lastLoginUrl?: string;
   viewerId?: string;
+  inviteCode?: string;
+  invite?: AccountInviteInfo;
   headlessAfterLogin?: boolean;
   cdpUrl?: string;
   gpmProfile?: string;
@@ -233,6 +246,8 @@ export interface AccountSummaryItem {
   busy: boolean;
   pendingLogin: boolean;
   viewerId?: string;
+  inviteCode?: string;
+  invite?: AccountInviteInfo;
   lastVerifiedAt?: string;
   browserMode: BrowserMode;
   gpmProfile?: string;
@@ -325,6 +340,18 @@ export interface ResetMuseBulkResult {
   message: string;
 }
 
+export interface AccountQuotaLimitBucket {
+  label?: string | null;
+  percentUsed?: number | null;
+  remaining?: number | null;
+  total?: number | null;
+  used?: number | null;
+  unit?: string | null;
+  resetAt?: string | null;
+  status?: "available" | "low" | "exhausted" | "unlimited" | "unknown" | "auth_error" | "check_failed" | null;
+  rawText?: string | null;
+}
+
 export interface AccountQuotaBulkItem {
   accountId: string;
   ok: boolean;
@@ -339,6 +366,12 @@ export interface AccountQuotaBulkItem {
   source: "api" | "dom" | "runtime_limit" | "auth_check";
   rawSummary?: string | null;
   error?: string | null;
+  weeklyLimit?: AccountQuotaLimitBucket | null;
+  temporaryLimit?: AccountQuotaLimitBucket | null;
+  weeklyVideoLimit?: AccountQuotaLimitBucket | null;
+  totalTokens?: AccountQuotaLimitBucket | null;
+  inviteCode?: string | null;
+  invite?: AccountInviteInfo | null;
 }
 
 export interface AccountQuotaBulkResult {

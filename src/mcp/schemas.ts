@@ -269,6 +269,17 @@ export const doctorOutputSchema = z.object({
   issues: z.array(z.string()),
 });
 
+export const accountInviteSchema = z.object({
+  code: z.string(),
+  state: z.string().nullable().optional(),
+  useCount: z.number().nullable().optional(),
+  maxUses: z.number().nullable().optional(),
+  usesLeft: z.number().nullable().optional(),
+  hasRedeemedInviteCode: z.boolean().nullable().optional(),
+  inviteLink: z.string().nullable().optional(),
+  checkedAt: z.number().optional(),
+});
+
 export const accountSummaryItemSchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -277,6 +288,8 @@ export const accountSummaryItemSchema = z.object({
   busy: z.boolean(),
   pendingLogin: z.boolean(),
   viewerId: z.string().optional(),
+  inviteCode: z.string().optional(),
+  invite: accountInviteSchema.optional(),
   lastVerifiedAt: z.string().optional(),
   browserMode: z.string(),
   proxy: z.string().optional(),
@@ -374,6 +387,18 @@ export const resetMuseBulkOutputSchema = z.object({
   message: z.string(),
 });
 
+export const quotaLimitBucketSchema = z.object({
+  label: z.string().nullable().optional(),
+  percentUsed: z.number().nullable().optional(),
+  remaining: z.number().nullable().optional(),
+  total: z.number().nullable().optional(),
+  used: z.number().nullable().optional(),
+  unit: z.string().nullable().optional(),
+  resetAt: z.string().nullable().optional(),
+  status: z.enum(["available", "low", "exhausted", "unlimited", "unknown", "auth_error", "check_failed"]).nullable().optional(),
+  rawText: z.string().nullable().optional(),
+});
+
 export const accountQuotaBulkOutputSchema = z.object({
   checked: z.number().int().nonnegative(),
   available: z.number().int().nonnegative(),
@@ -396,6 +421,12 @@ export const accountQuotaBulkOutputSchema = z.object({
       source: z.enum(["api", "dom", "runtime_limit", "auth_check"]),
       rawSummary: z.string().nullable().optional(),
       error: z.string().nullable().optional(),
+      weeklyLimit: quotaLimitBucketSchema.nullable().optional(),
+      temporaryLimit: quotaLimitBucketSchema.nullable().optional(),
+      weeklyVideoLimit: quotaLimitBucketSchema.nullable().optional(),
+      totalTokens: quotaLimitBucketSchema.nullable().optional(),
+      inviteCode: z.string().nullable().optional(),
+      invite: accountInviteSchema.nullable().optional(),
     }),
   ),
   message: z.string(),
@@ -460,6 +491,8 @@ export const dumpDomOutputSchema = z.object({
 
 export const accountQuotaOutputSchema = z.object({
   accountId: z.string(),
+  inviteCode: z.string().optional(),
+  invite: accountInviteSchema.optional(),
   quota: z.object({
     remaining: z.number().nullable(),
     total: z.number().nullable(),
@@ -472,6 +505,10 @@ export const accountQuotaOutputSchema = z.object({
     source: z.enum(["api", "dom", "runtime_limit", "auth_check"]),
     rawSummary: z.string().nullable().optional(),
     error: z.string().nullable().optional(),
+    weeklyLimit: quotaLimitBucketSchema.nullable().optional(),
+    temporaryLimit: quotaLimitBucketSchema.nullable().optional(),
+    weeklyVideoLimit: quotaLimitBucketSchema.nullable().optional(),
+    totalTokens: quotaLimitBucketSchema.nullable().optional(),
   }),
 });
 

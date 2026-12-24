@@ -176,7 +176,13 @@ export class MuseStore {
   async markAccountStatus(
     accountId: string,
     connectionStatus: AccountConnectionStatus,
-    details: { viewerId?: string; lastLoginUrl?: string; makeDefault?: boolean } = {},
+    details: {
+      viewerId?: string;
+      lastLoginUrl?: string;
+      makeDefault?: boolean;
+      inviteCode?: string;
+      invite?: AccountRecord["invite"];
+    } = {},
   ): Promise<AccountRecord> {
     return this.withAccountsLock(async () => {
       const id = validateAccountId(accountId);
@@ -189,6 +195,12 @@ export class MuseStore {
       account.lastVerifiedAt = new Date().toISOString();
       if (details.viewerId) account.viewerId = details.viewerId;
       if (details.lastLoginUrl) account.lastLoginUrl = details.lastLoginUrl;
+      if (details.invite) {
+        account.invite = details.invite;
+        account.inviteCode = details.invite.code;
+      } else if (details.inviteCode) {
+        account.inviteCode = details.inviteCode;
+      }
       if (connectionStatus === "connected") {
         account.headlessAfterLogin = true;
         // the default changes only when it is missing or not connected: the one the owner picks stays
