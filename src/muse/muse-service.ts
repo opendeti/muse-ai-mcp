@@ -1676,18 +1676,40 @@ export class MuseService {
     return { page, before: mine?.found ? mine.assistantsBefore : sentBefore };
   }
 
+  /**
+   * Opens the account's page on the direct route (`proxy: "none"`) to download an already-generated clip fast
+   * without saturating the video proxy; falls back to the account's configured proxy if direct access fails.
+   */
+  private async directDownloadPage(accountId: string): Promise<MusePage> {
+    try {
+      const direct = await this.browsers.pageFor(accountId, { proxy: "none" });
+      await this.driver.requireMuseSession(direct, this.museUrl);
+      return direct;
+    } catch {
+      const fallback = await this.browsers.pageFor(accountId);
+      await this.driver.requireMuseSession(fallback, this.museUrl);
+      return fallback;
+    }
+  }
+
   /** A clip Muse has made, read again on the account's own route (its proxy hold let go): that page and the clip's URLs there. */
   private async ownRouteReply(job: MuseJob): Promise<{ page: MusePage; urls: string[]; error?: string }> {
     this.releaseClip(job.id);
-    const page = await this.browsers.pageFor(job.accountId);
-    await this.driver.requireMuseSession(page, this.museUrl);
+    const page = job.kind === "video" ? await this.directDownloadPage(job.accountId) : await this.browsers.pageFor(job.accountId);
+    if (job.kind !== "video") await this.driver.requireMuseSession(page, this.museUrl);
     if (!threadIdOf(job.threadUrl)) return { page, urls: [] };
     await this.driver.openChat(page, this.museUrl, job.threadUrl!);
     const read = await this.driver.readMessages(page, 60).catch(() => null);
     const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
     if (!mine?.found) return { page, urls: [] };
     const lazyUrls = typeof (page as { locator?: unknown }).locator === "function"
-      ? await revealLazyVideoUrlsInChat(page, mine.assistantsBefore, { keepLightboxOpen: true }).catch(() => [] as string[]) : [];
+      ? await revealLazyVideoUrlsInChat(page, mine.assistantsBefore, {
+          hoverTimeoutMs: 12_000,
+          lightboxTimeoutMs: 35_000,
+          maxLoadingTimeoutMs: 50_000,
+          keepLightboxOpen: true,
+        }).catch(() => [] as string[])
+      : [];
     if (lazyUrls.length > 0) return { page, urls: lazyUrls };
     const again = await this.driver.pollAssistantReply(page, mine.assistantsBefore, OWN_ROUTE_READ_MS, undefined, { expectMedia: "video", museUrl: this.museUrl });
     return { page, urls: again.finished && !again.error ? again.mediaUrls : [], ...(again.error ? { error: again.error } : {}) };
@@ -1716,8 +1738,8 @@ export class MuseService {
 
     // a file is downloaded on the account's own route, never through the proxy (it carries the prompt's send only)
     await this.browsers.runExclusive(job.accountId, async () => {
-      const page = await this.browsers.pageFor(job.accountId);
-      await this.driver.requireMuseSession(page, this.museUrl);
+      const page = job.kind === "video" ? await this.directDownloadPage(job.accountId) : await this.browsers.pageFor(job.accountId);
+      if (job.kind !== "video") await this.driver.requireMuseSession(page, this.museUrl);
       if (job.threadUrl) {
         await this.driver.openChat(page, this.museUrl, job.threadUrl);
       }
@@ -1736,6 +1758,16 @@ export class MuseService {
       const hasOnlyBlobUrls =
         job.mediaUrls.length === 0 || job.mediaUrls.every((url) => url.startsWith("blob:"));
       let urls = hasOnlyBlobUrls ? [] : job.mediaUrls;
+      if (urls.length === 0 && job.kind === "video" && typeof (page as { locator?: unknown }).locator === "function") {
+        const read = await this.driver.readMessages(page, 60).catch(() => null);
+        const mine = read ? replyForPrompt(read.messages, job.prompt) : null;
+        urls = await revealLazyVideoUrlsInChat(page, mine?.found ? mine.assistantsBefore : 0, {
+          hoverTimeoutMs: 12_000,
+          lightboxTimeoutMs: 35_000,
+          maxLoadingTimeoutMs: 50_000,
+          keepLightboxOpen: true,
+        }).catch(() => []);
+      }
       if (urls.length === 0) {
         const read = await this.driver.readMessages(page, 20);
         const latestMediaMsg = [...read.messages]
@@ -1746,11 +1778,16 @@ export class MuseService {
       if (urls.length === 0) {
         throw new MuseError("download_failed", `No downloadable media links found for job '${job.id}'.`);
       }
-      const dl = await this.driver.downloadMediaUrls(page, urls, targetDir, {
-        jobId: job.id,
-        ...(job.fileName ? { stem: job.fileName } : {}),
-        fallbackMediaType: job.kind === "video" ? "video" : "image",
-      });
+      let dl: Awaited<ReturnType<MuseDriver["downloadMediaUrls"]>>;
+      try {
+        dl = await this.driver.downloadMediaUrls(page, urls, targetDir, {
+          jobId: job.id,
+          ...(job.fileName ? { stem: job.fileName } : {}),
+          fallbackMediaType: job.kind === "video" ? "video" : "image",
+        });
+      } finally {
+        if (job.kind === "video") await closeMediaLightboxIfOpen(page).catch(() => undefined);
+      }
       if (dl.savedPaths.length === 0 && dl.failures.length > 0) {
         throw new MuseError(
           "download_failed",
@@ -1761,7 +1798,7 @@ export class MuseService {
       job.downloadedFiles = dl.savedPaths;
       job.mediaProbe = dl.probes;
       job.outputDirectory = targetDir;
-      if (dl.savedPaths.length > 0 && job.status === "failed" && job.errorCode === "timeout") {
+      if (dl.savedPaths.length > 0 && (job.status === "failed" || job.status === "running")) {
         job.status = "completed";
         job.progress = 100;
         delete job.error;
@@ -1854,6 +1891,7 @@ export class MuseService {
           const tickBudgetMs = Math.min(2_500, remainingMs);
           const outcome = await this.driver.pollAssistantReply(page, before, tickBudgetMs, onProgress, {
             ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
+            ...(job.kind === "video" && clipProxy ? { fastLazyVideoCheck: true } : {}),
             museUrl: this.museUrl,
             onDebug: (info) => this.logger.debug("Poll tick", { jobId: job.id, ...info }),
           });
@@ -1888,6 +1926,7 @@ export class MuseService {
             });
             return "done" as const;
           }
+          if (outcome.pendingVideoCard) return "sleep_video_card" as const;
           return outcome.finished ? ("sleep_clip" as const) : ("sleep_tick" as const);
         });
 
@@ -1896,7 +1935,9 @@ export class MuseService {
         const sleepMs =
           tickResult === "sleep_clip"
             ? Math.min(this.clipWait.recheckMs, Math.max(0, deadline - Date.now()))
-            : Math.min(2_500, Math.max(25, emptyNewThreadMs), Math.max(0, deadline - Date.now()));
+            : tickResult === "sleep_video_card"
+              ? Math.min(5_000, Math.max(0, deadline - Date.now()))
+              : Math.min(2_500, Math.max(25, emptyNewThreadMs), Math.max(0, deadline - Date.now()));
         if (sleepMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
         }
@@ -1904,6 +1945,7 @@ export class MuseService {
           const job = await this.store.getJob(jobId);
           if (!ENDED.has(job.status)) this.holdClip(job, clipProxy);
         }
+        // Never force-reload the thread while a video card is actively loading its blob: MP4.
         forceReopenNext = tickResult === "sleep_clip";
       }
       await this.settleUnfinishedJobAtDeadline(jobId);
@@ -1953,6 +1995,7 @@ export class MuseService {
     for (;;) {
       const outcome = await this.driver.pollAssistantReply(page, before, Math.max(1_000, deadline - Date.now()), onProgress, {
         ...(job.kind === "image" || job.kind === "video" ? { expectMedia: job.kind } : {}),
+        ...(job.kind === "video" && clipProxy ? { fastLazyVideoCheck: true } : {}),
         museUrl: this.museUrl,
         onDebug: (info) => this.logger.debug("Poll tick", { jobId: job.id, ...info }),
       });

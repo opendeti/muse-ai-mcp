@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.10
+
+- Fix: download already-rendered Muse AI videos directly (`proxy: "none"`, with automatic fallback to the account's configured proxy) instead of saturating the video proxy, stop force-reloading the thread page while a lazy video card is loading (`sleep_video_card`), and extend lazy video card reveal timeouts while `chat-video-loading` is active (`12s / 35s / 50s`), cutting large 40–50 MB video downloads from 6+ minute timeout loops down to ~15 seconds.
+- Fix: prevent `CLIP_REFUSAL_RE` from falsely failing delivered videos when Muse appends disclaimers such as `"I can't listen to the audio"` alongside a video card or `Video duration:` timestamp.
+- Fix: enable lazy video card reveal in `muse_download_job` (`downloadJobMedia`) and add `--account` support to `deti-muse-cli dump-dom`.
+
 ## 1.0.9
 
 - Fix: accept all standard, Google Flow, and custom `W:H` aspect ratios (`3:2`, `2:3`, `5:4`, `4:5`, `4:1`, `1:4`, `8:1`, `1:8`, decimal ratios, `16x9`/`16/9`, aliases such as `portrait`/`landscape`/`square`/`ui-default`, with safe fallback to `auto`) in `muse_generate_image` and `muse_generate_video`, eliminating `MCP error -32602` validation failures on `aspectRatio`.

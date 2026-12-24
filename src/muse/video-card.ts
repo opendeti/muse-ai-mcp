@@ -15,7 +15,8 @@ const LIMIT_OR_QUOTA_RE =
 const BLOCKED_POLICY_RE =
   /violates?\s+(?:our\s+)?(?:content\s+|safety\s+)?polic|content\s+policy|safety\s+(?:filter|policy|guidelines)|moderation|inappropriate|not\s+allowed|can(?:not|['’]?t)\s+fulfill|cannot\s+assist|prohibited\s+content|\b(?:vi\s+pham\s+chinh\s+sach|noi\s+dung\s+khong\s+phu\s+hop)\b/i;
 const CLIP_REFUSAL_RE =
-  /\bdon['’]?t\s+have\s+a\s+scene(?:\s+to\s+generate\s+from\s+that)?|\bcan(?:not|['’]?t| not)\s+(?:generate|create|make)\s+(?:a\s+|this\s+)?(?:video|clip)|\bunable\s+to\s+(?:generate|create|make)\s+(?:a\s+|this\s+)?(?:video|clip)|\b(?:can['’]?t|cannot|can not|unable to|not able to|won['’]?t be able)\b|\b(?:khong\s+(?:the|lam\s+duoc|tao\s+duoc)|chua\s+(?:lam|tao)\s+duoc|tu\s+choi)\b/i;
+  /\bdon['’]?t\s+have\s+a\s+scene(?:\s+to\s+generate\s+from\s+that)?|\b(?:can(?:not|['’]?t|\s+not)|unable\s+to|not\s+able\s+to|won['’]?t\s+be\s+able\s+to)\s+(?:generate|create|make|produce|render|deliver|complete|fulfill|process|provide)\s+(?:a\s+|this\s+|that\s+|the\s+|your\s+)?(?:video|clip|mp4|scene|request|footage)\b|\b(?:khong\s+(?:the|lam\s+duoc|tao\s+duoc)|chua\s+(?:lam|tao)\s+duoc|tu\s+choi)\s+(?:tao\s+|lam\s+|xuat\s+)?(?:video|clip|canh|yeu\s+cau)\b/i;
+const DELIVERED_VIDEO_DURATION_RE = /\bvideo\s+duration\s*:\s*\d+:\d+/i;
 const CLIP_NO_OUTPUT_RE =
   /\b(?:didn['’]?t|did\s+not|failed\s+to)\s+(?:generate|produce|create|render)(?:\s+(?:a|any|the|this))?(?:\s+(?:video|clip|mp4))?\b|\bno\s+(?:playable\s+)?(?:video|clip|mp4)\s+(?:was\s+|were\s+)?(?:produced|generated|created|exists?|yet|available)\b|\bdo\s+not\s+claim\s+(?:clip|video)\s+exists?\b|\b(?:chua\s+(?:ra\s+duoc|co\s+file|tao\s+ra\s+duoc)|khong\s+tao\s+ra\s+duoc)\s+(?:video|clip|mp4)\b/i;
 const VIDEO_NOT_FOUND_RE = /video not found|\bkhong tim thay video\b/i;
@@ -44,6 +45,25 @@ export function classifyPendingClipReply(
 ): PendingClipClassification {
   const trimmed = replyText.trim();
   const folded = foldMuseText(trimmed);
+  const hasDeliveredVideo = options.hasVideoCard || DELIVERED_VIDEO_DURATION_RE.test(trimmed);
+
+  if (hasDeliveredVideo) {
+    if (VIDEO_NOT_FOUND_RE.test(folded)) {
+      const limitMs = options.notFoundLimitMs ?? 120_000;
+      if (options.elapsedMs >= limitMs) {
+        return {
+          isNotFound: true,
+          terminalError: new MuseError(
+            "generation_failed",
+            `Muse AI reported 'Video not found' for the generated video: ${trimmed.slice(0, 240)}`,
+            { retryable: true },
+          ),
+        };
+      }
+      return { isNotFound: true };
+    }
+    return { isActivelyGenerating: false };
+  }
 
   if (isVideoRegionRefusal(trimmed)) {
     return {
@@ -132,13 +152,28 @@ async function extractNonAvatarVideosFromScope(scope: Locator): Promise<string[]
   return [...out];
 }
 
-async function pollVideos(scope: Locator, timeoutMs: number): Promise<string[]> {
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+async function isVideoLoadingInScope(scope: Locator): Promise<boolean> {
+  const loadingCount = await scope
+    .locator('[data-testid="chat-video-loading"], [data-hatch-video-ready="false"]')
+    .count()
+    .catch(() => 0);
+  return loadingCount > 0;
+}
+
+async function pollVideos(scope: Locator, timeoutMs: number, maxLoadingTimeoutMs = timeoutMs): Promise<string[]> {
+  const startedAt = Date.now();
+  const baseDeadline = startedAt + Math.max(0, timeoutMs);
+  const hardDeadline = startedAt + Math.max(timeoutMs, maxLoadingTimeoutMs);
   while (true) {
     const urls = await extractNonAvatarVideosFromScope(scope);
     if (urls.length > 0) return urls;
-    if (Date.now() >= deadline) return [];
-    await sleep(150);
+    const now = Date.now();
+    if (now >= hardDeadline) return [];
+    if (now >= baseDeadline) {
+      const stillLoading = await isVideoLoadingInScope(scope);
+      if (!stillLoading) return [];
+    }
+    await sleep(200);
   }
 }
 
@@ -164,10 +199,11 @@ export async function closeMediaLightboxIfOpen(page: Page): Promise<void> {
 export async function revealLazyVideoUrlsInChat(
   page: Page,
   beforeAssistantCount = 0,
-  options: { hoverTimeoutMs?: number; lightboxTimeoutMs?: number; keepLightboxOpen?: boolean } = {},
+  options: { hoverTimeoutMs?: number; lightboxTimeoutMs?: number; maxLoadingTimeoutMs?: number; keepLightboxOpen?: boolean } = {},
 ): Promise<string[]> {
-  const hoverMs = options.hoverTimeoutMs ?? 5_000;
-  const lightboxMs = options.lightboxTimeoutMs ?? 5_000;
+  const hoverMs = options.hoverTimeoutMs ?? 12_000;
+  const lightboxMs = options.lightboxTimeoutMs ?? 30_000;
+  const maxLoadingMs = options.maxLoadingTimeoutMs ?? Math.max(lightboxMs, 45_000);
   const assistants = page.locator(MUSE_SELECTORS.assistantMessage);
   const total = await assistants.count().catch(() => 0);
   const revealed = new Set<string>();
@@ -182,8 +218,8 @@ export async function revealLazyVideoUrlsInChat(
     if ((await wrapper.count().catch(() => 0)) === 0) continue;
 
     await wrapper.scrollIntoViewIfNeeded().catch(() => undefined);
-    await wrapper.hover({ timeout: hoverMs }).catch(() => undefined);
-    const fromHover = await pollVideos(msg, hoverMs);
+    await wrapper.hover({ timeout: Math.min(hoverMs, 5_000) }).catch(() => undefined);
+    const fromHover = await pollVideos(msg, hoverMs, hoverMs);
     if (fromHover.length > 0) {
       for (const url of fromHover) revealed.add(url);
       continue;
@@ -193,7 +229,7 @@ export async function revealLazyVideoUrlsInChat(
     const lightbox = page.locator(MUSE_SELECTORS.mediaLightbox).first();
     const lightboxVisible = (await lightbox.count().catch(() => 0)) > 0 || (await lightbox.isVisible().catch(() => false));
     if (lightboxVisible) {
-      const fromLightbox = await pollVideos(lightbox, lightboxMs);
+      const fromLightbox = await pollVideos(lightbox, lightboxMs, maxLoadingMs);
       for (const url of fromLightbox) revealed.add(url);
 
       // Keep the lightbox mounted while the caller downloads blob: URLs so React does not revokeObjectURL prematurely.

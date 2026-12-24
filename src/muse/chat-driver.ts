@@ -38,6 +38,8 @@ export interface PollOutcome {
 export interface PollAssistantOptions {
   expectMedia?: "image" | "video";
   museUrl?: string;
+  /** When polling through a slow video proxy, avoid blocking 30-45s on lazy video card download so caller can switch to direct download immediately. */
+  fastLazyVideoCheck?: boolean;
   onDebug?: (info: Record<string, unknown>) => void;
 }
 
@@ -677,7 +679,10 @@ export async function pollAssistantReply(
       const idle = Date.now() - stableSince;
       if (stopCount === 0 && !snapshot.anyBusy) {
         if (options.expectMedia === "video" && snapshot.hasVideoCard && media.length === 0 && idle >= 1_000) {
-          const revealed = await revealLazyVideoUrlsInChat(page, beforeAssistantCount, { keepLightboxOpen: true });
+          const revealOpts = options.fastLazyVideoCheck
+            ? { hoverTimeoutMs: 1_500, lightboxTimeoutMs: 1_500, maxLoadingTimeoutMs: 1_500, keepLightboxOpen: true }
+            : { keepLightboxOpen: true };
+          const revealed = await revealLazyVideoUrlsInChat(page, beforeAssistantCount, revealOpts);
           const threadUrl = await resolveCurrentThreadUrl(page, museOrigin);
           if (revealed.length > 0) return { finished: true, reply: snapshot.combinedText, mediaUrls: revealed, needsApproval: false, threadUrl };
           return { finished: true, reply: snapshot.combinedText, mediaUrls: [], pendingVideoCard: true, needsApproval: false, threadUrl };

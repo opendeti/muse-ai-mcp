@@ -343,7 +343,8 @@ async function main(): Promise<void> {
 
     if (command === "dump-dom") {
       const chatTarget = optionValue(args.slice(1), "--chat");
-      const dump = await muse.dumpDom(undefined, chatTarget);
+      const accountId = optionValue(args.slice(1), "--account");
+      const dump = await muse.dumpDom(accountId, chatTarget);
       console.log(JSON.stringify(dump, null, 2));
       return;
     }

@@ -217,6 +217,23 @@ test("isVideoRegionRefusal and classifyPendingClipReply fail fast on new Muse re
   const active = classifyPendingClipReply(stillGenerating, { hasVideoCard: false, elapsedMs: 1_000 });
   assert.equal(active.terminalError, undefined);
   assert.equal(active.isActivelyGenerating, true);
+
+  // A delivered video reply with a polite audio disclaimer ("I can't listen to the audio") MUST NOT be rejected as a refusal
+  const deliveredWithAudioNote =
+    "Got it — Auntie Sau, Teo, and the fish-seller neighbor.\n\nHere's your 10-second vertical clip.\n\nVideo duration: 0:10\n0:10\n\nI can't listen to the audio, so please check her two Vietnamese lines, lip-sync, and that there's no music.";
+  const deliveredCheckNoCard = classifyPendingClipReply(deliveredWithAudioNote, { hasVideoCard: false, elapsedMs: 1_000 });
+  assert.equal(deliveredCheckNoCard.terminalError, undefined);
+  const deliveredCheckWithCard = classifyPendingClipReply("I can't listen to the audio on this clip.", {
+    hasVideoCard: true,
+    elapsedMs: 1_000,
+  });
+  assert.equal(deliveredCheckWithCard.terminalError, undefined);
+  // Real refusal without a video card still fails fast
+  const realRefusal = classifyPendingClipReply("Sorry, I can't generate this video due to safety rules.", {
+    hasVideoCard: false,
+    elapsedMs: 1_000,
+  });
+  assert.equal(realRefusal.terminalError?.code, "generation_failed");
 });
 
 test("MuseService fails fast when a video job stays stuck on /thread/new with empty reply", async (t) => {
