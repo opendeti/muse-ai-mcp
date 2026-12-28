@@ -329,3 +329,46 @@ test("MuseService.submitJob queues excess jobs immediately and refreshJob does n
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("BrowserPoolController staggers simultaneous cold browser launches via maxConcurrentLaunches", async () => {
+  const openHandles = new Set<string>();
+  let launchingNow = 0;
+  let peakLaunching = 0;
+
+  const pool = new BrowserPoolController({
+    getLimits: () => ({
+      maxConcurrentImages: 10,
+      maxConcurrentVideos: 10,
+      maxBrowsers: 10,
+      maxConcurrentLaunches: 2,
+      browserIdleMs: 20_000,
+    }),
+    listManagedAccountIds: () => [...openHandles],
+    isManagedEvictable: () => true,
+    closeManagedAccount: async (id) => {
+      openHandles.delete(id);
+      pool.onClosed(id);
+    },
+  });
+
+  await Promise.all(
+    Array.from({ length: 6 }, async (_, idx) => {
+      const id = `cold-${idx + 1}`;
+      const release = await pool.acquireLaunchSlot(id);
+      launchingNow += 1;
+      peakLaunching = Math.max(peakLaunching, launchingNow);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        openHandles.add(id);
+        pool.touch(id);
+      } finally {
+        launchingNow -= 1;
+        release();
+      }
+    }),
+  );
+
+  assert.equal(openHandles.size, 6);
+  assert.ok(peakLaunching <= 2, `expected peakLaunching <= 2, got ${peakLaunching}`);
+  pool.dispose();
+});

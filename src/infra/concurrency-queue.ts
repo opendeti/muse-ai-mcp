@@ -8,6 +8,7 @@ export interface ConcurrencyLimits {
   readonly maxConcurrentImages: number;
   readonly maxConcurrentVideos: number;
   readonly maxBrowsers: number;
+  readonly maxConcurrentLaunches?: number;
   readonly browserIdleMs: number;
 }
 
@@ -21,7 +22,8 @@ export interface ConcurrencyConfigOptions {
 const GIB = 1024 * 1024 * 1024;
 const DEFAULT_MAX_IMAGES = 4;
 const DEFAULT_MAX_VIDEOS = 2;
-const DEFAULT_BROWSER_IDLE_MS = 45_000;
+const DEFAULT_MAX_CONCURRENT_LAUNCHES = 2;
+const DEFAULT_BROWSER_IDLE_MS = 20_000;
 const MIN_BROWSER_IDLE_MS = 5_000;
 
 interface CachedPrefsEntry {
@@ -147,6 +149,15 @@ export function resolveConcurrencyLimits(opts: ConcurrencyConfigOptions): Concur
   );
   const maxBrowsers = Math.max(1, configuredBrowsers ?? autoBrowserCap);
 
+  const configuredLaunches =
+    parsePositiveInt(opts.overrides?.maxConcurrentLaunches) ??
+    parsePositiveInt(env[`${prefix}_MAX_CONCURRENT_LAUNCHES`]) ??
+    parsePositiveInt(env.DETI_MEDIA_MAX_CONCURRENT_LAUNCHES);
+  const maxConcurrentLaunches = Math.max(
+    1,
+    Math.min(maxBrowsers, configuredLaunches ?? DEFAULT_MAX_CONCURRENT_LAUNCHES),
+  );
+
   const browserIdleMs =
     parseIdleMs(opts.overrides?.browserIdleMs) ??
     parseIdleMs(env[`${prefix}_BROWSER_IDLE_MS`]) ??
@@ -156,6 +167,7 @@ export function resolveConcurrencyLimits(opts: ConcurrencyConfigOptions): Concur
     maxConcurrentImages,
     maxConcurrentVideos,
     maxBrowsers,
+    maxConcurrentLaunches,
     browserIdleMs,
   };
 }

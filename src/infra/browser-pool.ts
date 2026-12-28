@@ -114,10 +114,19 @@ export class BrowserPoolController {
    */
   async acquireLaunchSlot(accountId: string): Promise<() => void> {
     while (!this.disposed) {
-      const cap = Math.max(1, this.hooks.getLimits().maxBrowsers);
+      const limits = this.hooks.getLimits();
+      const cap = Math.max(1, limits.maxBrowsers);
+      const launchCap = Math.max(1, Math.min(cap, limits.maxConcurrentLaunches ?? 2));
       const activeOthers = new Set<string>(this.hooks.listManagedAccountIds());
       for (const id of this.launching) activeOthers.add(id);
       activeOthers.delete(accountId);
+
+      // Stagger cold browser launches so a large batch never spawns 8-10 Chromium trees in the same tick.
+      const otherLaunching = this.launching.size - (this.launching.has(accountId) ? 1 : 0);
+      if (otherLaunching >= launchCap) {
+        await this.waitForSlotChange();
+        continue;
+      }
 
       if (activeOthers.size < cap) {
         this.launching.add(accountId);
