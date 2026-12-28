@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+
+- Perf: stagger simultaneous cold Chromium launches in `BrowserPoolController` via `maxConcurrentLaunches` (default `2`, configurable via `MUSE_MCP_MAX_CONCURRENT_LAUNCHES`) so multi-account batches never cold-boot 8–10 Chrome trees in the same second, and shorten `DEFAULT_BROWSER_IDLE_MS` from `45s` to `20s` to reclaim RAM faster across rotating accounts.
+
 ## 1.0.10
 
 - Fix: download already-rendered Muse AI videos directly (`proxy: "none"`, with automatic fallback to the account's configured proxy) instead of saturating the video proxy, stop force-reloading the thread page while a lazy video card is loading (`sleep_video_card`), and extend lazy video card reveal timeouts while `chat-video-loading` is active (`12s / 35s / 50s`), cutting large 40–50 MB video downloads from 6+ minute timeout loops down to ~15 seconds.
