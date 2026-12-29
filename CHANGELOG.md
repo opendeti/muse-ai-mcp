@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.12
+
+- Fix: preserve matched limit notices via `extractFailureExcerpt` instead of slicing from index 0 in `classifyMuseFailure` and `classifyPendingClipReply`, and match `"weekly video generation limit"` / `"limit has been reached"` directly so video jobs fail fast instead of waiting out the polling window.
+- Fix: classify `buildRuntimeMuseQuotaLimit` against the full unfolded reason text (preserving `weeklyVideoLimit`, 7-day `resetAt`, token balances, and image eligibility) and pass combined `job.error + job.reply` in `MuseStore.noteQuotaOutcome` with tightened limit patterns.
+
 ## 1.0.11
 
 - Perf: stagger simultaneous cold Chromium launches in `BrowserPoolController` via `maxConcurrentLaunches` (default `2`, configurable via `MUSE_MCP_MAX_CONCURRENT_LAUNCHES`) so multi-account batches never cold-boot 8–10 Chrome trees in the same second, and shorten `DEFAULT_BROWSER_IDLE_MS` from `45s` to `20s` to reclaim RAM faster across rotating accounts.
