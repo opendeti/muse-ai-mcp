@@ -1,5 +1,5 @@
 import type { Locator, Page } from "playwright-core";
-import { MuseError, type MuseErrorCode } from "../domain/errors.js";
+import { extractFailureExcerpt, MuseError, type MuseErrorCode } from "../domain/errors.js";
 import { isVideoRegionRefusal } from "../domain/video-access.js";
 import { MUSE_SELECTORS } from "./selectors.js";
 
@@ -11,7 +11,7 @@ export function foldMuseText(text: string): string {
 
 const VALID_MEDIA_URL_RE = /^(?:https?:|blob:)/i;
 const LIMIT_OR_QUOTA_RE =
-  /rate.?limit|too many requests|quota(?: exceeded| reached)?|usage.?limit|token.?limit|context.?limit|context.?length|max tokens|message.?limit|24[\s-]*hour.?limit|daily (?:video )?limit|hourly limit|video.?limit|limit (?:reached|exceeded)|(?:reached|hit) your limit|out of credits|no credits|credit limit|try again in|come back in|no take exists|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
+  /rate.?limit|too many requests|quota(?: exceeded| reached)?|usage.?limit|token.?limit|context.?limit|context.?length|max tokens|message.?limit|24[\s-]*hour.?limit|daily (?:video )?limit|hourly limit|weekly\s+video(?:\s+generation)?\s+limit|video(?:\s+generation)?\s+limit|video.?limit|limit\s+(?:has\s+been\s+)?(?:reached|exceeded)|(?:reached|hit)\s+(?:your|the)\s+(?:(?:weekly|daily|monthly|temporary)\s+)?(?:video\s+)?(?:generation\s+)?limit|out of credits|no credits|credit limit|try again in|come back in|no take exists|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
 const BLOCKED_POLICY_RE =
   /violates?\s+(?:our\s+)?(?:content\s+|safety\s+)?polic|content\s+policy|safety\s+(?:filter|policy|guidelines)|moderation|inappropriate|not\s+allowed|can(?:not|['’]?t)\s+fulfill|cannot\s+assist|prohibited\s+content|\b(?:vi\s+pham\s+chinh\s+sach|noi\s+dung\s+khong\s+phu\s+hop)\b/i;
 const CLIP_REFUSAL_RE =
@@ -74,9 +74,13 @@ export function classifyPendingClipReply(
   }
   if (LIMIT_OR_QUOTA_RE.test(folded)) {
     return {
-      terminalError: new MuseError("quota_exceeded", `Muse AI reported a usage/token limit: ${trimmed.slice(0, 300)}`, {
-        retryable: false,
-      }),
+      terminalError: new MuseError(
+        "quota_exceeded",
+        `Muse AI reported a usage/token limit: ${extractFailureExcerpt(trimmed, LIMIT_OR_QUOTA_RE, 300)}`,
+        {
+          retryable: false,
+        },
+      ),
     };
   }
   if (BLOCKED_POLICY_RE.test(folded)) {

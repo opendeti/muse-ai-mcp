@@ -765,15 +765,15 @@ export class MuseStore {
   /** A failed job with a quota/rate-limit error records the appropriate limit bucket + ISO resetAt on its account. */
   private async noteQuotaOutcome(job: MuseJob): Promise<void> {
     if (job.status !== "failed") return;
-    const text = `${job.error ?? ""} ${job.reply ?? ""}`.trim();
+    const text = `${job.error ?? ""}\n${job.reply ?? ""}`.trim();
     const isLimitError =
       job.errorCode === "quota_exceeded" ||
-      /(?:temporary|temporarily|rate[\s_-]*limit|weekly\s+video(?:\s+generation)?\s+limit|weekly\s+limit|out\s+of\s+credits|quota\s+exceeded|gioi\s*han\s*(?:tam\s*thoi|hang\s*tuan|video))/i.test(
+      /(?:temporary\s+limit|temporarily\s+limited|rate[\s_-]*limit|weekly\s+video(?:\s+generation)?\s+limit|video(?:\s+generation)?\s+limit|weekly\s+limit|reached\s+(?:your|the)\s+(?:(?:weekly|daily|monthly|temporary)\s+)?(?:video\s+)?(?:generation\s+)?limit|out\s+of\s+(?:credits|tokens)|quota\s+exceeded|gioi\s*han\s*(?:tam\s*thoi|hang\s*tuan|video))/i.test(
         text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0110\u0111]/g, "d"),
       );
     if (!isLimitError) return;
     const kind: "image" | "video" = job.kind === "video" ? "video" : "image";
-    await this.recordRuntimeQuotaLimit(job.accountId, job.error ?? job.reply ?? "Quota exhausted", kind);
+    await this.recordRuntimeQuotaLimit(job.accountId, text || "Quota exhausted", kind);
   }
 
   /** The latest job made for a caller's request key that did not fail; null when none. */

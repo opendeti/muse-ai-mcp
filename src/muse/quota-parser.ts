@@ -1417,19 +1417,44 @@ export function buildRuntimeMuseQuotaLimit(
   now = Date.now(),
 ): MuseQuotaInfo {
   const prevRefMs = typeof prevQuota?.checkedAt === "number" && Number.isFinite(prevQuota.checkedAt) ? prevQuota.checkedAt : now;
-  const summaryText = reasonMsg.trim().slice(0, 200) || "Quota exhausted";
-  const folded = foldAscii(summaryText);
+  const fullReason = reasonMsg.trim() || "Quota exhausted";
+  const folded = foldAscii(fullReason);
   const isWeeklyVideoLimit =
     WEEKLY_VIDEO_LIMIT_RE.test(folded) ||
     (kind === "video" && /\b(?:video(?:\s+generation)?\s+limit|gioi\s*han\s*(?:tao\s*)?video)\b/i.test(folded));
   const isTemporaryLimit =
     !isWeeklyVideoLimit &&
-    /\b(?:temporary|temporarily|short[\s_-]?term|hourly|session|burst|cooldown|rate[\s_-]?limit|too\s+many\s+requests|429|try\s+again\s+in|tam\s*thoi|thu\s+lai\s+sau)\b/i.test(
+    /\b(?:temporary\s+limit|temporarily\s+limited|short[\s_-]?term|hourly\s+limit|burst|cooldown|rate[\s_-]*limit|too\s+many\s+requests|429|try\s+again\s+in|tam\s*thoi|thu\s+lai\s+sau)\b/i.test(
       folded,
     );
   const isDailyLimit = !isWeeklyVideoLimit && !isTemporaryLimit && /\b(?:daily|today|24[\s-]?hour|hom\s+nay|hang\s+ngay)\b/i.test(folded);
   const isHourlyLimit = /\b(?:hourly|1\s*hour|per\s*hour|moi\s*gio)\b/i.test(folded);
   const isWeeklyLimit = !isWeeklyVideoLimit && !isTemporaryLimit && /\b(?:weekly|7[\s-]?day|hang\s+tuan)\b/i.test(folded);
+  const excerptPattern = isWeeklyVideoLimit
+    ? /\b(?:weekly\s+video(?:\s+generation)?\s+limit|video(?:\s+generation)?\s+limit|reached\s+(?:your|the)\s+weekly\s+video|gioi\s*han\s*(?:tao\s*)?video)\b/i
+    : /\b(?:temporary\s+limit|temporarily\s+limited|rate[\s_-]*limit|too\s+many\s+requests|daily\s+limit|weekly\s+limit|usage\s+limit|token\s+limit|out\s+of\s+(?:credits|tokens)|quota|limit\s+(?:has\s+been\s+)?(?:reached|exceeded)|gioi\s*han|het\s+(?:luot|token|credit))\b/i;
+  let summaryText = fullReason;
+  if (fullReason.length > 240) {
+    const direct = excerptPattern.exec(fullReason);
+    let idx = direct?.index ?? -1;
+    if (idx < 0) {
+      let off = 0;
+      for (const line of fullReason.split(/\r?\n/)) {
+        if (excerptPattern.test(foldAscii(line))) {
+          idx = off;
+          break;
+        }
+        off += line.length + 1;
+      }
+    }
+    if (idx >= 0) {
+      const lineStart = fullReason.lastIndexOf("\n", idx);
+      const start = lineStart >= 0 && idx - lineStart <= 80 ? lineStart + 1 : Math.max(0, idx - 48);
+      summaryText = fullReason.slice(start, start + 240).trim();
+    } else {
+      summaryText = fullReason.slice(0, 240);
+    }
+  }
 
   const resetMatch =
     folded.match(/\b(?:resets?|try\s+again)\s+(?:in|at|on)\s+([A-Za-z0-9:,\-\/\s]{2,32})/i) ??

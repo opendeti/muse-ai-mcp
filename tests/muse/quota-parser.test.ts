@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { classifyMuseFailure } from "../../src/domain/errors.js";
 import { MuseStore } from "../../src/infra/store.js";
+import { classifyPendingClipReply } from "../../src/muse/video-card.js";
 import {
   buildRuntimeMuseQuotaLimit,
   extractInviteFromPayload,
@@ -317,6 +319,140 @@ describe("Muse AI quota parser (total tokens, temporary limit, weekly limit)", (
         () => store.selectConnectedAccount({ accountId: "auto", forVideo: true, now: afterReset + 1_000 }),
         (err: unknown) => err instanceof Error && /reached their video limit/i.test(err.message),
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves weekly video generation limit notices after long preambles across errors, video-card, quota-parser, and store", async () => {
+    const longReply = [
+      "Generating your 24-second 16:9 sequence — TD_LOC50 stone quern veranda, Huyen Nha in milk-cream top and cinnamon apron, locked-off tripod with 0ms cuts. Locked in: S01 bamboo cover lift, S02–S04 soaked beans checked and rinsed, S05 basin to the quern shelf, S06–S07 pitcher/scoop and catching basin set, S08 T-bar grip and first scoop. Audio is handwork and mountain ambience only.",
+      "",
+      "Muse:",
+      "",
+      "You’ve reached your weekly video generation limit. Upgrade now to create more videos.",
+      "",
+      "Upgrade",
+      "",
+      "I couldn't render this one — your weekly video generation limit has been reached, so all eight shots are missing.",
+    ].join("\n");
+
+    // 1) classifyMuseFailure & classifyPendingClipReply must fail fast and retain the weekly video limit phrase.
+    const err = classifyMuseFailure(longReply);
+    assert.equal(err.code, "quota_exceeded");
+    assert.match(err.message, /weekly video generation limit/i);
+
+    const pending = classifyPendingClipReply(longReply, { hasVideoCard: false, elapsedMs: 5_000 });
+    assert.equal(pending.terminalError?.code, "quota_exceeded");
+    assert.match(pending.terminalError?.message ?? "", /weekly video generation limit/i);
+
+    // 2) buildRuntimeMuseQuotaLimit must classify against the full message, preserving 2B tokens & image eligibility.
+    const now = Date.parse("2026-12-29T03:00:00.000Z");
+    const prevQuota = {
+      remaining: 2_000_000_000,
+      total: 2_000_000_000,
+      used: 0,
+      unit: "tokens",
+      plan: "Muse Free",
+      resetAt: "2027-01-03T00:00:00.000Z",
+      checkedAt: now - 60_000,
+      status: "available" as const,
+      source: "api" as const,
+      weeklyLimit: {
+        label: "Weekly limit",
+        percentUsed: 0,
+        remaining: 100,
+        total: 100,
+        used: 0,
+        unit: "%",
+        resetAt: "2027-01-03T00:00:00.000Z",
+        status: "available" as const,
+      },
+      totalTokens: {
+        label: "Additional tokens",
+        percentUsed: 0,
+        remaining: 2_000_000_000,
+        total: 2_000_000_000,
+        used: 0,
+        unit: "tokens",
+        resetAt: null,
+        status: "available" as const,
+      },
+    };
+    const updated = buildRuntimeMuseQuotaLimit(prevQuota, longReply, "video", now);
+    assert.equal(updated.status, "available");
+    assert.equal(updated.totalTokens?.remaining, 2_000_000_000);
+    assert.equal(updated.weeklyVideoLimit?.status, "exhausted");
+    assert.equal(updated.weeklyVideoLimit?.resetAt, "2027-01-03T00:00:00.000Z");
+    assert.match(updated.error ?? "", /weekly video generation limit/i);
+    assert.equal(isMuseAccountLimitedForKind(updated, "video", now + 1_000), true);
+    assert.equal(isMuseAccountLimitedForKind(updated, "image", now + 1_000), false);
+
+    // 3) MuseStore.saveJob (noteQuotaOutcome) must pass full job.reply so timeout+reply records weeklyVideoLimit, not total exhaustion,
+    //    and must NOT misclassify benign words like "temporary" in a normal timeout reply as a quota limit.
+    const dir = mkdtempSync(path.join(os.tmpdir(), "muse-note-quota-"));
+    try {
+      const store = new MuseStore(dir);
+      await store.initialize();
+      await store.ensureAccount("acc-video-cap", "Video Cap");
+      await store.ensureAccount("acc-benign-timeout", "Benign Timeout");
+      await store.markAccountStatus("acc-video-cap", "connected");
+      await store.markAccountStatus("acc-benign-timeout", "connected");
+      await store.setAccountQuota("acc-video-cap", prevQuota, now);
+      await store.setAccountQuota("acc-benign-timeout", prevQuota, now);
+
+      await store.saveJob({
+        id: "11111111-1111-4111-8111-111111111111",
+        accountId: "acc-video-cap",
+        kind: "video",
+        status: "failed",
+        progress: 0,
+        prompt: "Test prompt",
+        newThread: true,
+        referenceFiles: [],
+        outputDirectory: dir,
+        download: true,
+        mediaUrls: [],
+        downloadedFiles: [],
+        createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+        errorCode: "timeout",
+        error: "Muse AI did not produce a finished video within the polling window.",
+        reply: longReply,
+      });
+
+      await store.saveJob({
+        id: "22222222-2222-4222-8222-222222222222",
+        accountId: "acc-benign-timeout",
+        kind: "video",
+        status: "failed",
+        progress: 0,
+        prompt: "Test prompt",
+        newThread: true,
+        referenceFiles: [],
+        outputDirectory: dir,
+        download: true,
+        mediaUrls: [],
+        downloadedFiles: [],
+        createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+        errorCode: "timeout",
+        error: "Muse AI did not produce a finished video within the polling window.",
+        reply: "Generating your video of a temporary wooden shelter in the bamboo forest.",
+      });
+
+      const list = (await store.listAccounts()).accounts;
+      const capAcc = list.find((a) => a.id === "acc-video-cap")!;
+      assert.equal(capAcc.quota?.status, "available");
+      assert.equal(capAcc.quota?.totalTokens?.remaining, 2_000_000_000);
+      assert.equal(capAcc.quota?.weeklyVideoLimit?.status, "exhausted");
+      assert.ok(capAcc.quota?.weeklyVideoLimit?.resetAt);
+
+      const benignAcc = list.find((a) => a.id === "acc-benign-timeout")!;
+      assert.equal(benignAcc.quota?.status, "available");
+      assert.equal(benignAcc.quota?.temporaryLimit ?? null, null);
+      assert.equal(benignAcc.quota?.weeklyVideoLimit ?? null, null);
+      assert.equal(benignAcc.quota?.totalTokens?.remaining, 2_000_000_000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

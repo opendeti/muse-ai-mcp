@@ -60,7 +60,7 @@ export class MuseError extends Error {
 }
 
 const QUOTA_FAILURE_PATTERN =
-  /rate.?limit|too many requests|quota(?: exceeded| reached)?|usage.?limit|token.?limit|context.?limit|context.?length|max tokens|message.?limit|24[\s-]*hour.?limit|daily (?:video )?limit|hourly limit|video.?limit|limit (?:reached|exceeded)|(?:reached|hit) your limit|out of credits|no credits|credit limit|try again in|come back in|no take exists|try again later|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
+  /rate.?limit|too many requests|quota(?: exceeded| reached)?|usage.?limit|token.?limit|context.?limit|context.?length|max tokens|message.?limit|24[\s-]*hour.?limit|daily (?:video )?limit|hourly limit|weekly\s+video(?:\s+generation)?\s+limit|video(?:\s+generation)?\s+limit|video.?limit|limit\s+(?:has\s+been\s+)?(?:reached|exceeded)|(?:reached|hit)\s+(?:your|the)\s+(?:(?:weekly|daily|monthly|temporary)\s+)?(?:video\s+)?(?:generation\s+)?limit|out of credits|no credits|credit limit|try again in|come back in|no take exists|try again later|\b(?:gioi han|het luot|het token|het credit|qua tai)\b/i;
 
 const BLOCKED_PROMPT_PATTERN =
   /violates? (?:our )?(?:content |safety )?polic|content policy|safety (?:filter|policy|guidelines)|moderation|inappropriate|not allowed|cannot fulfill|can['’]t fulfill|cannot assist|cannot generate|prohibited content|prompt injection|\b(?:vi pham chinh sach|noi dung khong phu hop)\b/i;
@@ -69,12 +69,39 @@ function foldAscii(text: string): string {
   return text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0111\u0110]/g, "d");
 }
 
+/**
+ * Extract a concise excerpt that preserves the matched failure/limit clause instead of
+ * slicing from index 0 (which often cuts off notices appended after a long assistant preamble).
+ */
+export function extractFailureExcerpt(rawText: string, pattern: RegExp, maxLen = 240): string {
+  const trimmed = rawText.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const direct = pattern.exec(trimmed);
+  let matchIdx = direct?.index ?? -1;
+  if (matchIdx < 0) {
+    // Match line-by-line on ASCII-folded text when accented/Unicode chars are involved.
+    const lines = trimmed.split(/\r?\n/);
+    let offset = 0;
+    for (const line of lines) {
+      if (pattern.test(foldAscii(line))) {
+        matchIdx = offset;
+        break;
+      }
+      offset += line.length + 1;
+    }
+  }
+  if (matchIdx < 0) return trimmed.slice(0, maxLen);
+  const lineStart = trimmed.lastIndexOf("\n", matchIdx);
+  const start = lineStart >= 0 && matchIdx - lineStart <= 80 ? lineStart + 1 : Math.max(0, matchIdx - 48);
+  return trimmed.slice(start, start + maxLen).trim();
+}
+
 export function classifyMuseFailure(noticeText: string): MuseError {
   const folded = foldAscii(noticeText);
   if (QUOTA_FAILURE_PATTERN.test(noticeText) || QUOTA_FAILURE_PATTERN.test(folded)) {
     return new MuseError(
       "quota_exceeded",
-      `Muse AI reported a usage or token limit: ${noticeText.trim().slice(0, 240)}`,
+      `Muse AI reported a usage or token limit: ${extractFailureExcerpt(noticeText, QUOTA_FAILURE_PATTERN, 240)}`,
       {
         retryable: false,
         suggestions: ["Wait until the Muse account quota resets or fail over to another account."],
